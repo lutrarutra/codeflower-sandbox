@@ -1,0 +1,100 @@
+#!/usr/local/bin/node
+// Asks the user for files the agent cannot get itself: a download that a bot
+// check, a login or a licence blocks, or data on the user's computer. The chat
+// shows a dialog where the user chooses files (or a folder); they are uploaded
+// into the workspace's attachments/ folder and this prints their paths.
+import { createConnection } from 'node:net';
+
+const usage = `Usage: codeflower-upload [--url URL]... [--folder] "what to upload and why"
+
+Asks the user, in the chat, to upload files from their computer: e.g. a paper
+or dataset the site will not let you download (bot check, login, licence), or
+data only they have. The chat shows a dialog with your message and links;
+the user downloads the files themselves and chooses them there.
+
+The files land in attachments/ in the workspace. Prints their paths, one a
+line, once the user has uploaded them; waits as long as the user takes, so run
+it with the longest timeout your shell tool allows. Exits 1 when the user
+declines. If the command is stopped before the user answers, the request stays
+in the chat: end your turn, and the files come to you as the user's next
+message.
+
+  --url URL    a page to download from, shown as a link (repeatable)
+  --folder     ask for a folder rather than files`;
+
+const args = process.argv.slice(2);
+const urls = [];
+const words = [];
+let folder = false;
+for (let index = 0; index < args.length; index++) {
+  const arg = args[index];
+  if (arg === '-h' || arg === '--help') {
+    console.log(usage);
+    process.exit(0);
+  } else if (arg === '--url') {
+    const value = args[++index];
+    if (value === undefined || !/^https?:\/\//i.test(value)) {
+      console.error(`--url needs an http(s) link\n\n${usage}`);
+      process.exit(2);
+    }
+    urls.push(value);
+  } else if (arg === '--folder') {
+    folder = true;
+  } else if (arg === '--') {
+    words.push(...args.slice(index + 1));
+    break;
+  } else {
+    words.push(arg);
+  }
+}
+const message = words.join(' ').trim();
+if (!message) {
+  console.error(usage);
+  process.exit(2);
+}
+
+const socketPath = process.env.CODEFLOWER_UPLOAD_SOCKET;
+if (!socketPath) {
+  console.error('codeflower-upload needs the code flower worker, which this sandbox is not running (e.g. a batch job).');
+  process.exit(1);
+}
+
+const socket = createConnection(socketPath);
+let reply = '';
+socket.setEncoding('utf8');
+socket.on('connect', () => {
+  socket.write(
+    `${JSON.stringify({
+      message,
+      urls,
+      folder,
+      // The words the bridge finds this command by among the running ones (callingChat).
+      args: message
+        .split(/\s+/)
+        .filter((word) => /^[A-Za-z0-9._-]{3,100}$/.test(word))
+        .slice(0, 3),
+      agent: process.env.CODEFLOWER_AGENT_NAME,
+      // What the agents export to their commands: the chat's session id.
+      sessionId: process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || undefined
+    })}\n`
+  );
+});
+socket.on('data', (chunk) => (reply += chunk));
+socket.on('error', (error) => {
+  console.error(`Could not reach the code flower worker: ${error.message}`);
+  process.exit(1);
+});
+socket.on('end', () => {
+  let result;
+  try {
+    result = JSON.parse(reply);
+  } catch {
+    console.error('The code flower worker sent no answer.');
+    process.exit(1);
+  }
+  if (result.error) {
+    console.error(result.error);
+    process.exit(1);
+  }
+  if (result.paths) console.log(result.paths);
+});

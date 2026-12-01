@@ -220,6 +220,16 @@ function otherChats() {
   ];
 }
 
+// Files the user uploads (codeflower-upload, attachments), through the worker's bridge.
+// Here too since a project's AGENTS.md is copied once and may predate it.
+function uploads() {
+  if (!process.env.CODEFLOWER_UPLOAD_SOCKET) return ['- Unavailable: this sandbox runs no code flower worker (e.g. a batch job).'];
+  return [
+    '- Files the user attaches to a message are in `attachments/` in the workspace; the message links them.',
+    '- When a download is blocked (bot check, login, licence) or the data is on the user\'s computer, `codeflower-upload --url URL "what and why"` asks the user to upload it and prints the paths. Run it with your shell tool\'s longest timeout; if it stops first, end your turn: the files come as a message.'
+  ];
+}
+
 // Waiting for something (codeflower-watch), which the worker's bridge runs.
 function watches() {
   if (!process.env.CODEFLOWER_WATCH_SOCKET) {
@@ -369,6 +379,7 @@ try {
     console.log('\n## Batch jobs\n' + batchJobs().join('\n'));
     console.log('\n## Roots (the map of ideas)\n' + roots().join('\n'));
     console.log('\n## Other chats\n' + otherChats().join('\n'));
+    console.log('\n## Files from the user\n' + uploads().join('\n'));
     console.log('\n## Waiting (watches)\n' + watches().join('\n'));
     networkAllowlist();
   } else {

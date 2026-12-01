@@ -45,6 +45,7 @@ import { createPromptQueue, queuedPromptOf } from './prompt-queue.js';
 import { createJobs, readJobsInfo } from './jobs.js';
 import { createWatches } from './watches.js';
 import { createChats, FORK_CONTEXT_META } from './chats.js';
+import { attachmentBlocks, createUploadRequests } from './upload-requests.js';
 import { ORCHESTRATOR_PROMPT, createOrchestrators, createTurnCollector } from './orchestrators.js';
 import { createRoots, RootsRequestError } from './roots.js';
 import { addWatchNeed, endWatchNeeds, readAll as readIdeas, rootsDir } from './roots-store.js';
@@ -600,6 +601,9 @@ export async function startBridge(options) {
     // `codeflower-watch` reaches the bridge here: commands the bridge runs
     // every so often for a chat until a condition holds (watches.js).
     watchSocket = join(tmpdir(), `codeflower-watch-${instanceId}.sock`),
+    // `codeflower-upload` reaches the bridge here: the agent asks the user for
+    // files, which the chat's window uploads into attachments/ (upload-requests.js).
+    uploadSocket = join(tmpdir(), `codeflower-upload-${instanceId}.sock`),
     // codeflower-orchestrator and the orchestrators' MCP server
     // (codeflower-orchestrator-mcp, started as `orchestratorMcp`) reach the
     // bridge here (orchestrators.js).
@@ -672,6 +676,7 @@ export async function startBridge(options) {
     ...(jobsInfo && jobsSpool ? { CODEFLOWER_JOBS_SOCKET: jobsSocket } : {}),
     ...(sessionsDirectory ? { CODEFLOWER_CHATS_SOCKET: chatsSocket, CODEFLOWER_ORCHESTRATOR_SOCKET: orchestratorSocket } : {}),
     CODEFLOWER_WATCH_SOCKET: watchSocket,
+    CODEFLOWER_UPLOAD_SOCKET: uploadSocket,
     // Where the browser's Chromium is (once installed), for the agent's own Playwright too (executablePath).
     ...(browserExecutable ? { CODEFLOWER_BROWSER_BIN: browserExecutable } : {})
   };
@@ -682,6 +687,8 @@ export async function startBridge(options) {
   // Watches (watches.js), once the agents are there.
   let watches;
   let watchesServer;
+  // The agents' requests for files (upload-requests.js).
+  let uploadRequestsServer;
   // The project's chats for codeflower-chat and the windows' forks (chats.js).
   let chats;
   let chatsServer;
@@ -1333,6 +1340,20 @@ export async function startBridge(options) {
         { jsonrpc: '2.0', method: '_codeflower/shown', params: { key: sessionKey(agentName, sessionId), sessionId, files, ...(note ? { message: note } : {}) } },
         except
       );
+      return true;
+    }
+    // Files the user uploaded for the agent's codeflower-upload: noted in the
+    // chat's transcript (`attached`, shown as the user's message with the
+    // files) and sent to the windows that have the chat open.
+    async function noteAttached(sessionId, files, message) {
+      if (!recorder || !(await recorder.isOpen(sessionId))) return false;
+      const note = typeof message === 'string' && message ? message.slice(0, 2000) : undefined;
+      recorder.record(sessionId, { kind: 'attached', files, ...(note ? { message: note } : {}) });
+      toSession(sessionId, {
+        jsonrpc: '2.0',
+        method: '_codeflower/attached',
+        params: { key: sessionKey(agentName, sessionId), sessionId, files, ...(note ? { message: note } : {}) }
+      });
       return true;
     }
     // Whether a window's `sessions/record` of a show repeats one noted above.
@@ -3940,6 +3961,19 @@ export async function startBridge(options) {
       },
       flush: () => recorder?.flush(),
       noteShown,
+      noteAttached,
+      // Files the user uploaded for a codeflower-upload that had stopped: the chat's next message.
+      attach(sessionId, files) {
+        const text = `I uploaded the ${files.length === 1 ? 'file' : 'files'} you asked for.`;
+        try {
+          promptQueue.add(sessionId, { prompt: [{ type: 'text', text }, ...attachmentBlocks(files)], text, title: text });
+        } catch (error) {
+          log(`Could not send ${sessionKey(agentName, sessionId)} the uploaded files: ${error.message}`);
+          return false;
+        }
+        drainQueue(sessionId);
+        return true;
+      },
       // The user's messages waiting for the chat's turn (an orchestrator's,
       // between its executor's steps): steered into the turn now, or left
       // waiting where the agent cannot take them (orchestrators.js).
@@ -3980,7 +4014,8 @@ export async function startBridge(options) {
       // allow), asked as a permission request in the chat: every window with
       // the chat open gets it, also those that open it later, and the first
       // answer resolves it (undefined when the agent is not running).
-      askUser(sessionId, { toolCall, options }) {
+      // `meta`: more of the request's `_meta` (e.g. codeflower-upload's dialog).
+      askUser(sessionId, { toolCall, options, meta }) {
         const host = agentHost;
         if (!host || closing || !childRunning(host.child)) return Promise.resolve(undefined);
         return new Promise((answer) => {
@@ -3990,7 +4025,7 @@ export async function startBridge(options) {
             jsonrpc: '2.0',
             id,
             method: 'session/request_permission',
-            params: { sessionId, toolCall, options, _meta: { 'codeflower/requestKey': key, 'codeflower/bridge': true } }
+            params: { sessionId, toolCall, options, _meta: { ...meta, 'codeflower/requestKey': key, 'codeflower/bridge': true } }
           };
           recorder?.fromAgent(message);
           host.waiting.set(key, { message, sessionId, answer });
@@ -4713,6 +4748,23 @@ export async function startBridge(options) {
     ...rootsTiming
   });
 
+  // codeflower-upload: the agent asks the user for files.
+  const uploadRequests = createUploadRequests({
+    askUser: (chat, question) => runtimes.get(chat.agent)?.askUser(chat.sessionId, question) ?? Promise.resolve(undefined),
+    attachment: (path) => uploads.attachment(path),
+    noteAttached: (chat, files, message) => runtimes.get(chat.agent)?.noteAttached(chat.sessionId, files, message),
+    deliver: (chat, files) => runtimes.get(chat.agent)?.attach(chat.sessionId, files),
+    task: initialPrompt !== undefined,
+    log
+  });
+  try {
+    uploadRequestsServer = await startShowServer(uploadSocket, (request, { signal }) =>
+      uploadRequests.handle(callingChat(request, 'codeflower-upload'), request, { signal })
+    );
+  } catch (error) {
+    log(`codeflower-upload is unavailable: ${error.message}`);
+  }
+
   // codeflower-chat: the project's chats, read by agents, and forked or started
   // by them once the user allows it in the calling chat; windows fork too.
   if (sessionsDirectory) {
@@ -4921,6 +4973,7 @@ export async function startBridge(options) {
       await browserServer?.close();
       await jobsServer?.close();
       await chatsServer?.close();
+      await uploadRequestsServer?.close();
       await orchestratorsServer?.close();
       await watchesServer?.close();
       jobs?.close();

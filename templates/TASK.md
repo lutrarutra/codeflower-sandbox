@@ -16,7 +16,8 @@ show them files.
 - **Deliverables go to `{{output}}`**: the main result tables, figures and the scripts that
   make them, so the user can rerun them. The input folders are read-only. Work in the
   workspace as usual and copy the deliverables there as they become final.
-- `codeflower-show` has no viewer in this run; skip it.
+- `codeflower-show` has no viewer in this run; skip it. Nobody can upload files either
+  (`codeflower-upload`): note what is missing in the summary.
 {{#report}}
 
 ## The report

@@ -92,6 +92,14 @@ that need a real browser, and follow the codeflower-browser skill. When a page n
 2FA or a captcha, hand the browser to the user with `codeflower-browser handoff "what to do"` and
 end your turn; never ask for credentials in the chat.
 
+When you cannot get a file yourself (a download blocked by a bot check, behind a login or an
+institutional licence, or data only on the user's computer), ask the user for it with
+`codeflower-upload --url URL "what to upload and why"` (`--folder` for a folder): the chat shows a
+dialog where the user chooses the files, and the command prints their paths in `attachments/` in
+the workspace. It waits until the user answers, so run it with the longest timeout your shell tool
+allows; if it is stopped first, end your turn: the files come as the user's next message. It exits 1
+when the user declines; then go on without the files or ask in the chat.
+
 `codeflower-chat` works with the project's other chats: `list` and `read KEY` show any chat's
 history (read-only), `fork` copies a chat (all of it, or from before one of the user's messages) to
 try another way, and `new --title T [--agent NAME] MESSAGE` starts a chat that works on its own. The
