@@ -988,10 +988,10 @@ test('shows the files the agent asks for and lets the client read them', async (
   assert.equal(Buffer.from(file.data, 'base64').toString(), '<svg xmlns="http://www.w3.org/2000/svg"/>');
   assert.ok((await call(socket, '_codeflower/files/stat', { path })).result.mtimeMs > 0);
   const listing = (await call(socket, '_codeflower/files/list', { path: workspaceDirectory })).result;
-  // The socket is neither a file nor a folder, so it is not listed.
+  // The socket is neither a file nor a folder, so it is not listed; attachments/ is made at the start.
   assert.deepEqual(
     listing.entries.map((entry) => [entry.name, entry.type]),
-    [['figures', 'directory']]
+    [['attachments', 'directory'], ['figures', 'directory']]
   );
 
   // Session records and logins in the project state stay private; missing files are reported.
@@ -1138,10 +1138,10 @@ test('notes the files shown in their chat itself, also with no window connected,
   );
 });
 
-test('takes files attached to messages in chunks, into the workspace uploads folder only', async (t) => {
+test('takes files attached to messages in chunks, into the workspace attachments folder only', async (t) => {
   const workspaceDirectory = await mkdtemp(join(tmpdir(), 'codeflower-workspace-'));
   t.after(() => rm(workspaceDirectory, { recursive: true, force: true }));
-  const uploadsFolder = join(workspaceDirectory, 'uploads');
+  const uploadsFolder = join(workspaceDirectory, 'attachments');
   await mkdir(uploadsFolder);
   // A part an earlier bridge left behind.
   await writeFile(join(uploadsFolder, '.left-over.part'), 'stale');
@@ -1175,6 +1175,18 @@ test('takes files attached to messages in chunks, into the workspace uploads fol
   assert.equal((await upload('SMART-Heart.pptx', 'other slides')).result.name, 'SMART-Heart-1.pptx');
   assert.equal((await upload('C:\\Users\\ana\\.hidden\u0007.svg', '<svg/>')).result.name, 'hidden.svg');
   assert.match((await upload('big.zip', 'x'.repeat(65))).error.message, /larger than/);
+  // An attached folder's files keep their place in it.
+  const nested = async (relativePath, content) => {
+    const data = Buffer.from(content);
+    const { uploadId } = (await call(socket, '_codeflower/files/upload', { relativePath, size: data.length })).result;
+    await call(socket, '_codeflower/files/upload', { uploadId, offset: 0, data: data.toString('base64') });
+    return (await call(socket, '_codeflower/files/upload', { uploadId, finish: true })).result;
+  };
+  const inFolder = await nested('papers/2024/a.txt', 'abc');
+  assert.equal(inFolder.path, join(await realpath(uploadsFolder), 'papers', '2024', 'a.txt'));
+  assert.equal((await nested('papers/2024/a.txt', 'abc')).name, 'a-1.txt');
+  assert.match((await call(socket, '_codeflower/files/upload', { relativePath: 'papers/../x.txt', size: 1 })).error.message, /Hidden files/);
+  await rm(join(uploadsFolder, 'papers'), { recursive: true });
 
   // Chunks out of order, or larger than announced, are refused.
   const { uploadId } = (await call(socket, '_codeflower/files/upload', { name: 'a.png', size: 4 })).result;
@@ -1236,7 +1248,7 @@ test('sends files and folders to writable folders only, asking before replacing,
   assert.equal(await readFile(csv.path, 'utf8'), 'x,y\n1,2\n');
   const listing = (await call(socket, '_codeflower/files/list', { path: workspaceDirectory })).result;
   assert.equal(listing.writable, true);
-  assert.deepEqual(listing.entries.map((entry) => [entry.name, entry.writable]), [['data', true]]);
+  assert.deepEqual(listing.entries.map((entry) => [entry.name, entry.writable]), [['attachments', true], ['data', true]]);
   assert.equal((await call(socket, '_codeflower/files/list', { path: input })).result.writable, false);
   assert.equal((await call(socket, '_codeflower/files/list', { path: join(workspaceDirectory, '.git') })).result.writable, false);
 

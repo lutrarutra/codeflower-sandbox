@@ -1,16 +1,17 @@
 // Files the user sends to the sandbox, in VS Code or the app's page: attached
 // to a chat message, or dropped on a folder of the page's file tree. They come
 // over the window's own connection in chunks, so they reach sandboxes on other
-// machines the same way chats do. Attachments land in the workspace's uploads/
-// folder, where the agent finds them; files sent to a folder only in the
-// workspace or a read-write mount, never in a hidden folder.
+// machines the same way chats do. Attachments (files added to a message, or
+// sent when the agent asked for them with codeflower-upload) land in the
+// workspace's attachments/ folder, where the agent finds them; files sent to a
+// folder only in the workspace or a read-write mount, never in a hidden folder.
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, open, readdir, realpath, rename, statfs, unlink } from 'node:fs/promises';
-import { extname, join } from 'node:path';
+import { lstat, mkdir, open, readdir, realpath, rename, stat, statfs, unlink } from 'node:fs/promises';
+import { extname, join, sep } from 'node:path';
 import { InvalidRequest } from './agents.js';
 import { directoryWritable, mimeType, resolvePath } from './files.js';
 
-export const UPLOADS_FOLDER = 'uploads';
+export const UPLOADS_FOLDER = 'attachments';
 export const DEFAULT_UPLOAD_MAX_BYTES = 1024 * 1024 * 1024;
 // Each chunk is answered; the window keeps a few on the way, far below the
 // WebSocket's frame limit, and shows progress.
@@ -98,12 +99,14 @@ export function createUploads({ workspace, fileOptions = { workspace }, maxBytes
    * cannot lead the file, or a new folder, out of the writable folders.
    */
   const target = async ({ name, dir, relativePath }) => {
-    if (dir === undefined) {
-      await mkdir(folder, { recursive: true });
-      return { directory: folder, name: uploadName(name), inUploads: true };
+    if (dir === undefined) await mkdir(folder, { recursive: true });
+    if (dir === undefined && (relativePath === undefined || relativeSegments(relativePath).length === 1)) {
+      return { directory: folder, name: uploadName(relativePath ?? name), inUploads: true };
     }
+    // An attached folder's files keep their place in it; the window picks a
+    // free name for the folder itself.
     const segments = relativeSegments(relativePath ?? name);
-    let directory = await writableDirectory(dir);
+    let directory = await writableDirectory(dir ?? folder);
     for (const segment of segments.slice(0, -1)) {
       const next = join(directory, segment);
       await mkdir(next).catch((error) => {
@@ -111,7 +114,7 @@ export function createUploads({ workspace, fileOptions = { workspace }, maxBytes
       });
       directory = await writableDirectory(await realpath(next));
     }
-    return { directory, name: segments.at(-1), inUploads: false };
+    return { directory, name: segments.at(-1), inUploads: dir === undefined };
   };
 
   const start = async ({ name, size, dir, relativePath, conflict = 'number' }, owner) => {
@@ -241,11 +244,26 @@ export function createUploads({ workspace, fileOptions = { workspace }, maxBytes
 
   return {
     folder,
+    /**
+     * A file or folder in attachments/, as the chat keeps it: its real path,
+     * size and kind; undefined for anything else, so an answer to the
+     * agent's request for files cannot point it elsewhere.
+     */
+    async attachment(path) {
+      if (typeof path !== 'string' || !path) return undefined;
+      const root = await realpath(folder).catch(() => undefined);
+      const real = await realpath(path).catch(() => undefined);
+      if (!root || !real || !real.startsWith(root + sep)) return undefined;
+      const info = await stat(real).catch(() => undefined);
+      if (!info) return undefined;
+      return info.isDirectory() ? { path: real } : { path: real, size: info.size, mimeType: mimeType(real) };
+    },
     capability: { maxBytes, chunkBytes: UPLOAD_CHUNK_BYTES },
     exists,
     /**
-     * `_codeflower/files/upload`: start with {name, size}, or {dir, relativePath, size, conflict} for a
-     * folder; send {uploadId, offset, data}; then {uploadId, finish, sha256}.
+     * `_codeflower/files/upload`: start with {name, size} or {relativePath, size} to attach (into
+     * attachments/), or {dir, relativePath, size, conflict} for a folder; send {uploadId, offset, data};
+     * then {uploadId, finish, sha256}.
      */
     async handle(params, owner) {
       if (params?.cancel) {
@@ -261,8 +279,9 @@ export function createUploads({ workspace, fileOptions = { workspace }, maxBytes
     async release(owner) {
       await Promise.all([...uploads.values()].filter((upload) => upload.owner === owner).map(drop));
     },
-    /** Parts left behind when an earlier bridge stopped mid-upload. */
+    /** Parts left behind when an earlier bridge stopped mid-upload; the folder is made, for the windows' trees. */
     async removeLeftovers() {
+      await mkdir(folder, { recursive: true }).catch(() => {});
       const names = await readdir(folder).catch(() => []);
       await Promise.all(names.filter((name) => name.startsWith('.') && name.endsWith(PART)).map((name) => unlink(join(folder, name)).catch(() => {})));
     },

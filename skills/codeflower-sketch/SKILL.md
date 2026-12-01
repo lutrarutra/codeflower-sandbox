@@ -32,13 +32,13 @@ rules. Read it the first time icons come up, and explain them briefly to the use
    - Say what to look for, and give the search links `find` printed: Servier Medical Art for anatomy,
      cells, organs and lab items; SciDraw for animals, neuroscience and lab setups, mostly SVG.
    - Ask the user to download the file and **attach it in the chat** (the paperclip, or drag and
-     drop). It arrives as a file in `uploads/`.
+     drop). It arrives as a file in `attachments/`.
    - Import it:
-     - Servier: `codeflower-sketch import uploads/FILE --source servier` (a PNG, a .pptx kit, or the
+     - Servier: `codeflower-sketch import attachments/FILE --source servier` (a PNG, a .pptx kit, or the
        zip of all kits). Kits give SVG icons, one per drawing, and need LibreOffice (in the image);
        the zip of all kits takes several minutes, so say so before you start it.
      - SciDraw: needs the credit, so ask the user for the authors, license and DOI shown on the
-       drawing's page: `codeflower-sketch import uploads/FILE --source scidraw --authors "…" --license "CC BY 4.0" --doi …`.
+       drawing's page: `codeflower-sketch import attachments/FILE --source scidraw --authors "…" --license "CC BY 4.0" --doi …`.
    - Then offer to delete the upload; the gallery keeps its own copy.
 5. **When nothing fits,** ask the user before generating anything, and offer what is possible here:
    - Codex: your built-in image tool, then import the result with
