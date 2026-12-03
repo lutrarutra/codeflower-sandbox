@@ -59,7 +59,7 @@ FROM scratch AS audit
 ARG CODEFLOWER_AUDIT_VERSION
 ADD --keep-git-dir=false https://github.com/lutrarutra/codeflower-audit.git#${CODEFLOWER_AUDIT_VERSION} /
 
-FROM golang:1.26-bookworm@sha256:4ebd099cae89439fff17af404a9c724079d439b4d92178819318735312ee9eb3 AS audit-build
+FROM golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS audit-build
 ARG CODEFLOWER_AUDIT_VERSION
 WORKDIR /audit
 COPY --from=audit / ./
