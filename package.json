@@ -4,7 +4,7 @@
   "type": "module",
   "dependencies": {
     "@deepseek-ai/dsh": "0.2.2-rc.5",
-    "@agentclientprotocol/claude-agent-acp": "0.110.1",
+    "@agentclientprotocol/claude-agent-acp": "0.115.1",
     "@agentclientprotocol/codex-acp": "2.13.0",
     "@openai/codex": "0.172.0"
   },
