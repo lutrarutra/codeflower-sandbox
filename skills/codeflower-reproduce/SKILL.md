@@ -18,7 +18,7 @@ pipelines/NAME/
   workflow/config.yaml     every parameter and seed
   workflow/scripts/        one script per step (Python, R, bash); shared helpers in scripts/lib/
   workflow/prepare/        scripts that made slim bundled inputs from the full data (not run)
-  data/manifest.tsv        inputs: path, URL (empty when bundled), sha256, size, source
+  data/manifest.tsv        inputs: path, URL (empty when bundled), sha256, size, source, manual
   data/...                 the inputs; bundled ones are packed into the archive
   env/                     lockfiles (freeze writes them)
   expected/                checksums.tsv and reference copies (freeze writes them)
@@ -39,6 +39,15 @@ pipelines/NAME/
    `codeflower-repro data add pipelines/NAME data/raw/FILE --url URL` for a downloaded one (`--download`
    downloads it there first), or without `--url` for a bundled one. Bundle only what the pipeline reads:
    see "Bundling inputs" below.
+
+   An input that no program can download (the host answers a script with a bot check, a 403 or a
+   login page; it needs a sign-in, or a data use agreement), which the user downloaded in their own
+   browser, is a **manual** input: `codeflower-repro data add pipelines/NAME data/raw/FILE --url PAGE
+   --manual "STEPS"`, with the page to get it from and the steps a person takes there, in one line
+   (`Sign in at PAGE, open "Supplementary data", download Table S3 (xlsx)`). It is not packed (unless
+   `--bundle-data` and its licence allow it), and whoever reruns the archive gets it the same way and
+   passes the folder with `--data`; the sha256 makes sure it is the same file. Never get around a bot
+   check yourself.
 4. **Move the analysis in.** Copy the scripts that produced the final results into `workflow/scripts/`,
    one rule per step, and rewrite only how they get their paths and parameters:
    - Python: `snakemake.input[0]`, `snakemake.output.table`, `snakemake.params.seed`, `snakemake.config["..."]`.
@@ -59,7 +68,8 @@ pipelines/NAME/
    when the user wants one file that reproduces without any download. Add `--with-env` for an exact copy of the installed
    environment beside it (several GB, for this platform only) when the user wants it to work even
    after packages disappear from PyPI, CRAN or Bioconductor.
-9. **Test the archive**: `codeflower-repro test <path of NAME.tar.gz>`. It does what `codeflower
+9. **Test the archive**: `codeflower-repro test <path of NAME.tar.gz>` (with `--data pipelines/NAME`
+   when it has manual inputs). It does what `codeflower
    reproduce` does, as far as a sandbox can: unpacks the archive as packed, downloads the inputs it
    does not bundle, installs a **new** environment from the lockfiles only (the project's venv and R
    library stay out of it), runs the pipeline **without network** and compares every result. It must
@@ -68,7 +78,8 @@ pipelines/NAME/
    again. Never edit `expected/` by hand to make a test pass.
 10. **Hand over**: fill in README.md (with its Determinism table), translate the archive's path with
    `codeflower-path`, and tell the user what the test showed and the command to run **on their
-   computer**, outside the sandbox: `codeflower reproduce <archive on their computer> --output <a new
+   computer**, outside the sandbox (with `--data <the folder with the manual inputs>` when it has any;
+   README.md says how to get each): `codeflower reproduce <archive on their computer> --output <a new
    folder>` (with `--snapshot <env archive>` when packed with `--with-env`). That command is the final
    check, in a fresh sandbox from the image; you cannot run it yourself.
 

@@ -265,7 +265,7 @@ test('a slimmed bundled input records its source; prepare scripts may name local
     'import anndata\nadata = anndata.read_h5ad("/data/input/study/full.h5ad")\n');
   const added = run('data', 'add', pipeline, 'data/raw/counts.csv', '--source', 'raw counts of /data/input/study/full.h5ad by workflow/prepare/slim_input.py');
   assert.equal(added.status, 0, added.stderr);
-  assert.match(readFileSync(join(pipeline, 'data', 'manifest.tsv'), 'utf8'), /^path\turl\tsha256\tsize\tsource\n.*\traw counts of .*workflow\/prepare\/slim_input\.py\n$/s);
+  assert.match(readFileSync(join(pipeline, 'data', 'manifest.tsv'), 'utf8'), /^path\turl\tsha256\tsize\tsource\tmanual\n.*\traw counts of .*workflow\/prepare\/slim_input\.py\t\n$/s);
   assert.equal(run('freeze', pipeline).status, 0);
   const checked = run('check', pipeline);
   assert.equal(checked.status, 0, checked.stdout);
@@ -303,6 +303,59 @@ test('test reruns a packed archive in a new environment and compares it', { skip
   const failed = run('test', tampered, '--workdir', join(dir, 'tests'));
   assert.equal(failed.status, 2, failed.stdout + failed.stderr);
   assert.match(failed.stdout, /config\.yaml changed after packing/);
+});
+
+test('a manual input is listed with its steps, never packed, and test takes it from --data', { skip }, (t) => {
+  const { dir, run } = setup(t);
+  const pipeline = writePipeline(run, dir);
+  // A step that writes the values it reproduced: freeze keeps a reference copy, whatever its comparison.
+  const snakefile = join(pipeline, 'workflow', 'Snakefile');
+  writeFileSync(snakefile, readFileSync(snakefile, 'utf8')
+    .replace('"results/plot.png",\n\n', '"results/plot.png",\n        "results/fig1/values.json",\n\n') +
+    '\nrule fig1:\n    input:\n        "data/raw/portal.csv",\n    output:\n        "results/fig1/values.json",\n' +
+    '    log:\n        "logs/fig1.log",\n    shell:\n        "echo \'{{\\"rows\\": 1}}\' > {output}"\n');
+  mkdirSync(join(pipeline, 'data', 'raw'), { recursive: true });
+  writeFileSync(join(pipeline, 'data', 'raw', 'portal.csv'), 'id\n1\n');
+  const steps = 'Sign in at the portal, open Downloads and save "portal.csv"';
+  const bad = run('data', 'add', pipeline, 'data/raw/portal.csv', '--manual', ' ');
+  assert.equal(bad.status, 1);
+  const added = run('data', 'add', pipeline, 'data/raw/portal.csv', '--url', 'https://portal.example.org/study/1', '--manual', steps);
+  assert.equal(added.status, 0, added.stderr);
+  assert.match(added.stdout, /got by hand, not packed/);
+  assert.match(readFileSync(join(pipeline, 'data', 'manifest.tsv'), 'utf8'),
+    /data\/raw\/portal\.csv\thttps:\/\/portal\.example\.org\/study\/1\t[0-9a-f]{64}\t5\t\t"Sign in at the portal, open Downloads and save ""portal\.csv"""\n/);
+  const frozen = run('freeze', pipeline);
+  assert.equal(frozen.status, 0, frozen.stderr + frozen.stdout);
+  assert.equal(readFileSync(join(pipeline, 'expected', 'reference', 'results', 'fig1', 'values.json'), 'utf8').trim(), '{"rows": 1}');
+
+  const packed = run('pack', pipeline, '--out', join(dir, 'out'));
+  assert.equal(packed.status, 0, packed.stdout + packed.stderr);
+  assert.match(packed.stdout, /1 got by hand\./);
+  assert.match(packed.stdout, /data\/raw\/portal\.csv \(https:\/\/portal\.example\.org\/study\/1\): Sign in/);
+  const archive = join(dir, 'out', 'demo.tar.gz');
+  const listing = spawnSync('tar', ['tzf', archive], { encoding: 'utf8' }).stdout;
+  assert.doesNotMatch(listing, /portal\.csv/);
+  assert.match(listing, /demo\/expected\/reference\/results\/fig1\/values\.json/);
+
+  // Without the file, test stops and says how to get it; with a folder that holds it by name, it passes.
+  const without = run('test', archive, '--workdir', join(dir, 'tests'));
+  assert.equal(without.status, 2, without.stdout + without.stderr);
+  assert.match(without.stderr, /only a person can download[\s\S]*Sign in at the portal/);
+  const downloads = join(dir, 'Downloads');
+  mkdirSync(downloads);
+  writeFileSync(join(downloads, 'portal.csv'), 'id\n2\n');
+  const wrong = run('test', archive, '--workdir', join(dir, 'tests'), '--data', downloads);
+  assert.equal(wrong.status, 2);
+  assert.match(wrong.stderr, /sha256 differs/);
+  writeFileSync(join(downloads, 'portal.csv'), 'id\n1\n');
+  const passed = run('test', archive, '--workdir', join(dir, 'tests'), '--data', downloads);
+  assert.equal(passed.status, 0, passed.stdout + passed.stderr);
+  assert.match(passed.stdout, /Passed: 4 of 4 results match/);
+
+  // fetch downloads nothing for it, and says what is left to get by hand.
+  const fetched = run('data', 'fetch', pipeline, '--data', join(dir, 'elsewhere'));
+  assert.equal(fetched.status, 1);
+  assert.match(fetched.stderr, /get these by hand[\s\S]*portal\.csv/);
 });
 
 test('check warns about randomness without a seed', { skip }, (t) => {

@@ -6,7 +6,8 @@ A pipeline is a folder, by convention pipelines/NAME in the workspace:
   codeflower-repro.yaml   the manifest: image, platform, workflow, determinism, resources
   workflow/               Snakefile, config.yaml (parameters, seeds) and scripts/
   env/                    hash-pinned lockfiles of the project's environment (freeze writes them)
-  data/                   inputs: manifest.tsv lists each with its sha256 and, unless bundled in the archive, its URL
+  data/                   inputs: manifest.tsv lists each with its sha256 and, unless bundled in the archive, its URL,
+                          or for one that only a person can download, how to get it (manual)
   expected/checksums.tsv  the results and how each is compared (freeze writes it)
 
 Paths in the workflow are relative to a work directory that holds workflow/, data/, and what the
@@ -44,7 +45,9 @@ DATA_MANIFEST = "data/manifest.tsv"
 EXPECTED = "expected/checksums.tsv"
 SUMS = "SHA256SUMS"
 # source: where a bundled input came from, e.g. the full dataset and the script that slimmed it.
-DATA_COLUMNS = ["path", "url", "sha256", "size", "source"]
+# manual: how a person gets an input no program can download (a bot check, a sign-in, a data use
+# agreement); its url is then the page to get it from, and it is neither downloaded nor packed.
+DATA_COLUMNS = ["path", "url", "sha256", "size", "source", "manual"]
 # A file a step writes with the values it reproduced, by name (results/<id>/values.json); freeze keeps
 # a reference copy of each, so the archive carries the values themselves, not only their checksums.
 VALUES_FILE = "values.json"
@@ -591,7 +594,14 @@ def check_pipeline(pipeline, data_dir=None, packed=False, dry_run=True):
         problem = data_path_problem(row["path"])
         if problem:
             errors.append(f"{DATA_MANIFEST}: {problem}")
-        if not row["url"]:
+        if row["manual"]:
+            # Got by hand: neither downloaded nor packed; reproducing it needs the file (--data).
+            if not row["url"]:
+                warnings.append(f"{DATA_MANIFEST}: {row['path']} is a manual input without a URL: give the page "
+                                "to get it from (data add --url URL --manual ...)")
+            elif not URL.match(row["url"]):
+                errors.append(f"{DATA_MANIFEST}: {row['path']}: {row['url']!r} is not a URL")
+        elif not row["url"]:
             # Bundled: packed into the archive instead of downloaded.
             local_file = pipeline / row["path"]
             if not local_file.is_file():
@@ -789,7 +799,9 @@ codeflower reproduce {name}.tar.gz --output results-{name}
 ```
 
 It downloads the data, rebuilds the environment from `env/`, runs the workflow without network
-and compares every result with `expected/checksums.tsv`.
+and compares every result with `expected/checksums.tsv`. Inputs that only a person can download
+(the `manual` column of `data/manifest.tsv`) are not in the archive: get them as it says, put them in
+one folder and add `--data FOLDER`.
 
 ## Determinism
 
@@ -808,7 +820,8 @@ compared with a tolerance are marked in `expected/checksums.tsv`.
 1. Install the image's tools (see `codeflower-repro.yaml`, `image`) or Python and R of the same
    versions, then `uv pip install --require-hashes -r env/requirements.lock` and, in R,
    `renv::restore(lockfile = "env/R-library.lock")`.
-2. Download each file in `data/manifest.tsv` to its path and check its sha256.
+2. Download each file in `data/manifest.tsv` to its path (by hand where its `manual` column says how)
+   and check its sha256.
 3. Run `snakemake --cores 4 --snakefile workflow/Snakefile` in this folder.
 '''
 
@@ -853,21 +866,31 @@ def command_data(args):
         local = pipeline / args.path
         if args.download and not args.url:
             raise Failure("--download needs --url")
+        if args.download and args.manual:
+            raise Failure("a manual input is one no program can download: put the file there yourself")
+        if args.manual is not None and not args.manual.strip():
+            raise Failure("--manual needs the steps a person takes to get the file")
         if not local.is_file():
             if not args.download:
                 raise Failure(f"{local} is missing: put the file there (or a link to it), or pass --download")
             download(args.url, local)
         row = {"path": args.path, "url": args.url or "", "sha256": sha256_file(local), "size": str(local.stat().st_size),
-               "source": args.source or ""}
+               "source": args.source or "", "manual": " ".join((args.manual or "").split())}
         rows = [existing for existing in rows if existing["path"] != args.path] + [row]
         write_tsv(pipeline / DATA_MANIFEST, DATA_COLUMNS, sorted(rows, key=lambda r: r["path"]))
-        how = f"downloaded from {args.url}" if args.url else "bundled in the archive"
+        how = ("got by hand, not packed: " + row["manual"] if row["manual"]
+               else f"downloaded from {args.url}" if args.url else "bundled in the archive")
         print(f"{args.path}: {row['size']} bytes, sha256 {row['sha256']}, {how}")
         return 0
     # fetch
     target = Path(args.data) if args.data else pipeline
+    by_hand = []
     for row in rows:
         path = target / row["path"]
+        if row["manual"]:
+            if not (path.is_file() and sha256_file(path) == row["sha256"]):
+                by_hand.append(row)
+            continue
         if not row["url"] or (path.is_file() and sha256_file(path) == row["sha256"]):
             continue
         print(f"Downloading {row['path']} from {row['url']}…", file=sys.stderr)
@@ -875,7 +898,39 @@ def command_data(args):
         digest = sha256_file(path)
         if row["sha256"] and digest != row["sha256"]:
             raise Failure(f"{row['path']}: sha256 {digest}, expected {row['sha256']}")
+    if by_hand:
+        raise Failure("get these by hand and put them at their paths under " + str(target) + ":\n" +
+                      "\n".join(manual_steps(row) for row in by_hand))
     return 0
+
+
+def manual_steps(row):
+    """One line that tells a person how to get a manual input."""
+    where = f" ({row['url']})" if row["url"] else ""
+    return f"  {row['path']}{where}: {row['manual']} [sha256 {row['sha256']}]"
+
+
+def manual_inputs(pipeline, rows, data_dir, out_dir):
+    """Links each manual input the archive does not hold from data_dir into out_dir (at its path),
+    after checking its sha256. data_dir may hold it at its path (data/raw/x) or by its name alone."""
+    missing = []
+    for row in rows:
+        if not row["manual"] or (pipeline / row["path"]).is_file():
+            continue
+        candidates = [Path(data_dir) / row["path"], Path(data_dir) / Path(row["path"]).name] if data_dir else []
+        found = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if not found:
+            missing.append(row)
+            continue
+        if sha256_file(found) != row["sha256"]:
+            raise Failure(f"{found} is not the file {row['path']} names: its sha256 differs", status=2)
+        target = out_dir / row["path"]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.exists():
+            target.symlink_to(Path(os.path.abspath(found)))
+    if missing:
+        raise Failure("inputs only a person can download are missing: get them, put them in one folder and "
+                      "pass it with --data:\n" + "\n".join(manual_steps(row) for row in missing), status=2)
 
 
 def download(url, path):
@@ -1175,8 +1230,9 @@ def command_test(args):
         manifest = read_manifest(pipeline)
         rows = read_tsv(pipeline / DATA_MANIFEST, DATA_COLUMNS)
         downloads = root / "downloads"
+        manual_inputs(pipeline, rows, args.data, downloads)
         for row in rows:
-            if (pipeline / row["path"]).is_file():
+            if (pipeline / row["path"]).is_file() or row["manual"]:
                 continue
             if not row["url"]:
                 raise Failure(f"{row['path']} is bundled (no URL) but not in the archive", status=2)
@@ -1251,9 +1307,9 @@ def command_test(args):
 
 
 def packable_files(pipeline, include_sums=True, bundle_data=False):
-    """The files an archive holds: inputs with a URL only with bundle_data."""
+    """The files an archive holds: inputs with a URL, and manual ones, only with bundle_data."""
     downloaded = set() if bundle_data else \
-        {row["path"] for row in read_tsv(pipeline / DATA_MANIFEST, DATA_COLUMNS) if row["url"]}
+        {row["path"] for row in read_tsv(pipeline / DATA_MANIFEST, DATA_COLUMNS) if row["url"] or row["manual"]}
     files = []
     for path in sorted(pipeline.rglob("*")):
         relative = path.relative_to(pipeline)
@@ -1341,20 +1397,28 @@ def command_pack(args):
     deterministic_tar(archive, name, [(f, pipeline / f) for f in files + [SUMS]], epoch, follow=True)
     size = archive.stat().st_size
     print(f"Packed {len(files)} files into {archive} ({size / 2**20:.1f} MB), sha256 {sha256_file(archive)}.")
-    downloads = [row for row in rows if row not in bundled]
+    downloads = [row for row in rows if row not in bundled and not row["manual"]]
+    by_hand = [row for row in rows if row not in bundled and row["manual"]]
     for row in bundled:
         size = int(row["size"] or 0)
         note = "  <- large: bundle only what the pipeline reads?" if size > LARGE_BUNDLE_BYTES else ""
         print(f"  bundled {row['path']}: {size / 2**20:.1f} MB{note}")
     if rows:
         print(f"Inputs: {len(bundled)} bundled ({sum(int(r['size'] or 0) for r in bundled) / 2**20:.1f} MB), "
-              f"{len(downloads)} downloaded when reproduced.")
+              f"{len(downloads)} downloaded when reproduced" + (f", {len(by_hand)} got by hand." if by_hand else "."))
+        for row in by_hand:
+            print(manual_steps(row))
     if size > 2 * 2**30:
         print("warning: the archive is over 2 GB; consider depositing the largest inputs and listing their URLs")
     if args.with_env:
         print(f"Environment snapshot: {out / environment['snapshot']['file']}")
-    print(f"Test it here with: codeflower-repro test {archive}")
-    print("Then on the user's computer: codeflower reproduce <archive> --output <folder>")
+    if not by_hand:
+        print(f"Test it here with: codeflower-repro test {archive}")
+    if by_hand:
+        print(f"Test it here with: codeflower-repro test {archive} --data {pipeline}")
+        print("Then on the user's computer: codeflower reproduce <archive> --data <folder with the files got by hand> --output <folder>")
+    else:
+        print("Then on the user's computer: codeflower reproduce <archive> --output <folder>")
     return 0
 
 
@@ -1376,6 +1440,9 @@ def main():
     add.add_argument("path", help="where the workflow reads it, e.g. data/raw/counts.h5ad")
     add.add_argument("--url", help="a persistent URL to download it from; without one, the file is bundled in the archive")
     add.add_argument("--download", action="store_true", help="download it there first")
+    add.add_argument("--manual", metavar="STEPS",
+                     help="for a file no program can download (a bot check, a sign-in, an access agreement): how a person "
+                          "gets it; --url is then the page to get it from. It is not packed, and reproducing needs --data")
     add.add_argument("--source", help="where it came from, e.g. the full dataset and the script that slimmed it "
                                       "(workflow/prepare/…)")
     add.set_defaults(run=command_data)
@@ -1425,6 +1492,8 @@ def main():
                                                 "no network, compare the results")
     testing.add_argument("archive", help="NAME.tar.gz")
     testing.add_argument("--cores", type=int)
+    testing.add_argument("--data", help="a folder with the manual inputs (data/manifest.tsv's manual column), at their paths "
+                                        "or by name; the pipeline folder itself holds them")
     testing.add_argument("--workdir", help="where to test (default: the project's cache, removed afterwards)")
     testing.add_argument("--keep", action="store_true", help="keep the test folder")
     testing.add_argument("--verbose", action="store_true", help="show Snakemake's output")
