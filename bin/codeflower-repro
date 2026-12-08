@@ -45,6 +45,9 @@ EXPECTED = "expected/checksums.tsv"
 SUMS = "SHA256SUMS"
 # source: where a bundled input came from, e.g. the full dataset and the script that slimmed it.
 DATA_COLUMNS = ["path", "url", "sha256", "size", "source"]
+# A file a step writes with the values it reproduced, by name (results/<id>/values.json); freeze keeps
+# a reference copy of each, so the archive carries the values themselves, not only their checksums.
+VALUES_FILE = "values.json"
 EXPECTED_COLUMNS = ["path", "sha256", "size", "compare", "options"]
 COMPARATORS = ("exact", "text", "table", "image", "exists")
 # What a run may leave in its work directory besides workflow/ and data/.
@@ -1005,7 +1008,7 @@ def command_freeze(args):
     reference = pipeline / "expected" / "reference"
     shutil.rmtree(reference, ignore_errors=True)
     for row in expected:
-        if row["compare"] in ("table", "image", "text"):
+        if row["compare"] in ("table", "image", "text") or Path(row["path"]).name == VALUES_FILE:
             target = reference / row["path"]
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(first_dir / row["path"], target)
