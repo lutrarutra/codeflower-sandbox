@@ -6,6 +6,8 @@ import { claudePlugins } from './plugins.js';
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const USAGE_TIMEOUT_MS = 15_000;
+// What `claude setup-token`'s subscription tokens start with.
+const OAUTH_TOKEN_PREFIX = 'sk-ant-oat';
 // How an async task's end reads as a turn's stop reason.
 const TURN_END = { completed: 'end_turn', stopped: 'cancelled', failed: 'error' };
 // The longest a Bash command may run: 7 days, for long pipelines run in the
@@ -41,10 +43,15 @@ export default function claude({ descriptor, home, modules, environment }) {
       if (!home) return undefined;
       if (await exists(join(home, '.credentials.json'))) return 'subscription';
       if (/"primaryApiKey"\s*:\s*"[^"]+"/.test(await readText(join(home, '.claude.json')))) return 'api_key';
-      return (await readJson(join(home, 'settings.json')))?.env?.ANTHROPIC_API_KEY ? 'api_key' : undefined;
+      const env = (await readJson(join(home, 'settings.json')))?.env;
+      if (env?.CLAUDE_CODE_OAUTH_TOKEN) return 'subscription';
+      return env?.ANTHROPIC_API_KEY ? 'api_key' : undefined;
     },
     // The app config's key goes into the env of Claude Code's own
     // settings, which it applies to its sessions. A subscription login is kept.
+    // A long-lived subscription token (`claude setup-token`, sk-ant-oat…, as
+    // codeflower-gardener passes it in CI) goes in as CLAUDE_CODE_OAUTH_TOKEN,
+    // and either replaces the other.
     async provideKey(key) {
       if (!home) throw new InvalidRequest('CLAUDE_CONFIG_DIR is not set');
       if (await exists(join(home, '.credentials.json'))) return 'kept the existing subscription login';
@@ -54,8 +61,12 @@ export default function claude({ descriptor, home, modules, environment }) {
           (!settings.env || typeof settings.env !== 'object' || Array.isArray(settings.env))) {
         throw new Error(`Expected env to be a JSON object in ${file}`);
       }
-      if (settings.env?.ANTHROPIC_API_KEY === key) return undefined;
-      await writePrivate(file, `${JSON.stringify({ ...settings, env: { ...settings.env, ANTHROPIC_API_KEY: key } }, null, 2)}\n`);
+      const [variable, other] = key.startsWith(OAUTH_TOKEN_PREFIX)
+        ? ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY']
+        : ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'];
+      if (settings.env?.[variable] === key && !(other in (settings.env ?? {}))) return undefined;
+      const { [other]: _replaced, ...env } = settings.env ?? {};
+      await writePrivate(file, `${JSON.stringify({ ...settings, env: { ...env, [variable]: key } }, null, 2)}\n`);
       return undefined;
     },
     // The login's quota as Claude Code's `/usage` reads it, for windows that

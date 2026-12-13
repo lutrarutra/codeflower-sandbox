@@ -112,6 +112,19 @@ test("creates Claude Code's settings when they do not exist", async (t) => {
   assert.deepEqual(settings, { env: { ANTHROPIC_API_KEY: 'sk-ant' } });
 });
 
+test("stores a subscription token from `claude setup-token` as Claude Code's OAuth token, replacing a key", async (t) => {
+  const { agents, environment } = await setup(t);
+  const file = join(environment.CLAUDE_CONFIG_DIR, 'settings.json');
+  await writeFile(file, JSON.stringify({ env: { OTHER: '1', ANTHROPIC_API_KEY: 'sk-ant-api03-old' } }));
+  assert.equal(await agents.claude.provideKey('sk-ant-oat01-token'), undefined);
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { env: { OTHER: '1', CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-token' } });
+  assert.equal(await agents.claude.authKind(), 'subscription');
+  // And back: an API key replaces the token.
+  await agents.claude.provideKey('sk-ant-api03-new');
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { env: { OTHER: '1', ANTHROPIC_API_KEY: 'sk-ant-api03-new' } });
+  assert.equal(await agents.claude.authKind(), 'api_key');
+});
+
 test('keeps an existing Claude Code subscription login', async (t) => {
   const { agents, environment } = await setup(t);
   await writeFile(join(environment.CLAUDE_CONFIG_DIR, '.credentials.json'), '{}');
