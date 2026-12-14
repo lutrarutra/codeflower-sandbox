@@ -283,7 +283,11 @@ test('records the chat or subagent a command runs in, also when the agent export
 
   // The windows get both chats' keys, the subagent's with its parent's.
   const window = await open(bridge.address);
-  const { ideas } = (await call(window, '_codeflower/roots/list')).result;
+  // The list is the watcher's snapshot, which takes the command's write at its next look.
+  let ideas = [];
+  for (const start = Date.now(); ideas.length < 2 && Date.now() - start < 5000; await sleep(25)) {
+    ({ ideas } = (await call(window, '_codeflower/roots/list')).result);
+  }
   assert.match(ideas[1].chats[0].key, /child-/);
   assert.match(ideas[1].chats[0].parentKey, new RegExp(second));
 });
