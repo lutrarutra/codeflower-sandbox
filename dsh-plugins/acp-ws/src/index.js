@@ -1,10 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { AGENT_NAMES, createAgents, PROVIDED_KEYS_VARIABLE } from './agents.js';
+import { AGENT_NAMES, createAgents, ENDPOINTS_VARIABLE, PROVIDED_KEYS_VARIABLE } from './agents.js';
 import { readActions } from './actions.js';
 import { MCP_SERVERS_VARIABLE, parseMcpServers } from './mcp.js';
 import { PLUGINS_FETCH_VARIABLE, PLUGINS_VARIABLE, createPlugins, parsePlugins, runFetch } from './plugins.js';
-import { readKeyProxy, startEgressForwarder, startKeyForwarder, useKeyProxy } from './egress.js';
+import { readKeyProxy, shellKeyEnvironment, startEgressForwarder, startKeyForwarder, useKeyProxy } from './egress.js';
 import { PAGE_DIRECTORY } from './page.js';
 import { connectionUrl, pageLink, readyMessage, startBridge } from './server.js';
 import { EXIT_CODES, runTask } from './task.js';
@@ -60,6 +60,20 @@ try {
   throw new Error(`${PROVIDED_KEYS_VARIABLE} is not valid JSON`);
 }
 delete process.env[PROVIDED_KEYS_VARIABLE];
+// What the keys are for, where an agent has no one provider: the config's
+// provider, base_url and models (CODEFLOWER_AGENT_ENDPOINTS), not secret.
+let endpoints = {};
+try {
+  endpoints = JSON.parse(process.env[ENDPOINTS_VARIABLE] || '{}');
+} catch {
+  throw new Error(`${ENDPOINTS_VARIABLE} is not valid JSON`);
+}
+delete process.env[ENDPOINTS_VARIABLE];
+for (const [name, endpoint] of Object.entries(endpoints ?? {})) {
+  if (!agents[name] || !endpoint || typeof endpoint !== 'object') continue;
+  if (agents[name].useEndpoint) agents[name].useEndpoint(endpoint);
+  else process.stderr.write(`${agents[name].label} takes no provider or endpoint from the app's config\n`);
+}
 const storedKeys = new Set();
 for (const [name, key] of Object.entries(providedKeys)) {
   if (!agents[name] || typeof key !== 'string' || !key) continue;
@@ -69,6 +83,16 @@ for (const [name, key] of Object.entries(providedKeys)) {
     else storedKeys.add(name);
   } catch (error) {
     throw new Error(`Could not store the API key from the app's config for ${agents[name].label}: ${error.message}`);
+  }
+}
+// An agent without a key in the config this time forgets the key proxy's
+// placeholder an earlier run stored, which would only fail now.
+for (const [name, agent] of Object.entries(agents)) {
+  if (typeof providedKeys[name] === 'string' && providedKeys[name]) continue;
+  try {
+    if (await agent.forgetPlaceholder?.()) process.stderr.write(`Removed the key proxy's placeholder for ${agent.label}: the app's config has no key for it\n`);
+  } catch (error) {
+    process.stderr.write(`Could not remove the key proxy's placeholder for ${agent.label}: ${error.message}\n`);
   }
 }
 
@@ -83,6 +107,7 @@ const keyForwarder = keyProxy.agents.length
     })
   : undefined;
 if (keyForwarder) useKeyProxy(agents, keyProxy.agents, storedKeys, keyForwarder.port);
+const shellEnvironment = keyForwarder ? await shellKeyEnvironment(agents, keyProxy.agents, storedKeys) : {};
 
 // MCP servers from the app's config. Their env and headers may hold secrets,
 // so the variable leaves the environment too; the bridge gives them to the
@@ -272,6 +297,7 @@ const bridge = await startBridge({
   slurmJobId: process.env.CODEFLOWER_SLURM_JOB_ID,
   sessionsDirectory: requiredEnvironment('CODEFLOWER_SESSIONS_DIR'),
   agents,
+  shellEnvironment,
   initialPrompt,
   // `codeflower run`: the agent its task is for.
   initialPromptAgent: process.env.CODEFLOWER_INITIAL_PROMPT_AGENT || undefined,

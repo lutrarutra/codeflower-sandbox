@@ -281,6 +281,7 @@ export function agentEnvironment(environment, harnessEnvironment = {}) {
   delete result.CODEFLOWER_TASK_INTERACTIVE;
   delete result.CODEFLOWER_INITIAL_PROMPT_FILE;
   delete result.CODEFLOWER_MCP_SERVERS;
+  delete result.CODEFLOWER_AGENT_ENDPOINTS;
   delete result.CODEFLOWER_PLUGINS;
   delete result.CODEFLOWER_PLUGINS_FETCH;
   // With the bridge, jobs go through it (and the user's approval); a task's
@@ -558,6 +559,9 @@ export async function startBridge(options) {
     // The agents the worker runs, by name (agents.js createAgents); each
     // starts when its first window connects.
     agents = {},
+    // What the shell terminal adds to the project's environment, so that an
+    // agent typed there calls through the key proxy (egress.js shellKeyEnvironment).
+    shellEnvironment = {},
     // The run's task (`codeflower run`), and the agent it is for.
     initialPrompt,
     initialPromptAgent,
@@ -1079,7 +1083,7 @@ export async function startBridge(options) {
       kind: 'shell',
       key: `shell:${randomUUID()}`,
       command: ['bash', '-l'],
-      env: agentEnvironment(environment),
+      env: { ...agentEnvironment(environment), ...shellEnvironment },
       cwd: workspace,
       size
     });

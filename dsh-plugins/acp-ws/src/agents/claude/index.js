@@ -1,6 +1,6 @@
 // Claude Code through its ACP adapter.
 import { dirname, join } from 'node:path';
-import { exists, InvalidRequest, newestFile, readJson, readText, writePrivate } from '../support.js';
+import { exists, InvalidRequest, isKeyPlaceholder, newestFile, readJson, readText, writePrivate } from '../support.js';
 import { transcriptPath } from './mirror.js';
 import { claudePlugins } from './plugins.js';
 
@@ -28,6 +28,21 @@ export default function claude({ descriptor, home, modules, environment }) {
     // in the environment, so a later run without it calls the API itself.
     useKeyProxy(url) {
       env.ANTHROPIC_BASE_URL = url;
+    },
+    // The same for `claude` typed in the sandbox's shell terminal.
+    async shellEnvironment() {
+      return env.ANTHROPIC_BASE_URL ? { ANTHROPIC_BASE_URL: env.ANTHROPIC_BASE_URL } : {};
+    },
+    // With no key in the app's config, a placeholder stored by an earlier run
+    // goes (isKeyPlaceholder), so that Claude Code asks to sign in.
+    async forgetPlaceholder() {
+      if (!home) return false;
+      const file = join(home, 'settings.json');
+      const settings = await readJson(file);
+      if (!isKeyPlaceholder(settings?.env?.ANTHROPIC_API_KEY)) return false;
+      const { ANTHROPIC_API_KEY: _placeholder, ...rest } = settings.env;
+      await writePrivate(file, `${JSON.stringify({ ...settings, env: rest }, null, 2)}\n`);
+      return true;
     },
     // Claude Code is not in the image, whose license does not allow passing it
     // on: the app downloads it and binds the SDK into `modules` and the CLI at

@@ -6,3 +6,9 @@ if [ -n "${CODEFLOWER_SANDBOX_PATH:-}" ]; then
   PATH="$CODEFLOWER_SANDBOX_PATH"
   export PATH
 fi
+# The shell terminal's own folders (CODEFLOWER_SHELL_PATH), first: wrappers
+# that send an agent typed there through the app's key proxy.
+if [ -n "${CODEFLOWER_SHELL_PATH:-}" ]; then
+  PATH="$CODEFLOWER_SHELL_PATH:$PATH"
+  export PATH
+fi

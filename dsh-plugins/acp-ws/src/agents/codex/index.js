@@ -12,7 +12,8 @@ import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { exists, InvalidRequest, newestFile, readJson, readText, writePrivate } from '../support.js';
+import { rm } from 'node:fs/promises';
+import { exists, InvalidRequest, isKeyPlaceholder, newestFile, readJson, readText, writePrivate, writeShellWrapper } from '../support.js';
 import { watchEvents } from './events.js';
 
 const PROXY = join(dirname(fileURLToPath(import.meta.url)), 'proxy.js');
@@ -38,6 +39,22 @@ export default function codex({ descriptor, home, nodePath, modules }) {
       const baseURL = `${url}/v1`;
       keyProxy = ['-c', `openai_base_url=${JSON.stringify(baseURL)}`];
       env.CODEX_CONFIG = JSON.stringify({ ...JSON.parse(env.CODEX_CONFIG || '{}'), openai_base_url: baseURL });
+    },
+    // `codex` typed in the sandbox's shell terminal: a wrapper that adds the
+    // setting, first on the terminal's PATH.
+    async shellEnvironment() {
+      if (!codexCommand || !keyProxy.length) return {};
+      return { PATH: await writeShellWrapper('codex', [...codexCommand, ...keyProxy]) };
+    },
+    // With no key in the app's config, a placeholder stored by an earlier run
+    // goes (isKeyPlaceholder), so that Codex asks to sign in.
+    async forgetPlaceholder() {
+      if (!home) return false;
+      const file = join(home, 'auth.json');
+      const auth = await readJson(file).catch(() => undefined);
+      if (auth?.tokens || !isKeyPlaceholder(auth?.OPENAI_API_KEY)) return false;
+      await rm(file, { force: true });
+      return true;
     },
     companion: codexCommand
       ? async () => {

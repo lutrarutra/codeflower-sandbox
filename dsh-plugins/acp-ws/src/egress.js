@@ -40,6 +40,24 @@ export function useKeyProxy(agents, names, stored, port) {
   }
 }
 
+// What the sandbox's shell terminal needs for those agents too, so that
+// `claude` or `codex` typed there calls through the forwarder: each agent's
+// variables (shellEnvironment), and the folders it puts first on the PATH in
+// CODEFLOWER_SHELL_PATH, which the image's profile script reads (a login
+// shell starts PATH over).
+export async function shellKeyEnvironment(agents, names, stored) {
+  const environment = {};
+  const folders = [];
+  for (const name of names) {
+    if (!stored.has(name)) continue;
+    const { PATH: folder, ...variables } = (await agents[name]?.shellEnvironment?.()) ?? {};
+    Object.assign(environment, variables);
+    if (folder) folders.push(folder);
+  }
+  if (folders.length) environment.CODEFLOWER_SHELL_PATH = folders.join(':');
+  return environment;
+}
+
 // The app's key proxy, which adds the agents' API keys to their requests
 // (CODEFLOWER_KEY_PROXY): a socket where the engine can share one, else an
 // address on the app's machine. Port 0 takes a free port: an Apptainer

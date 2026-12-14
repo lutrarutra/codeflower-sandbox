@@ -1,6 +1,8 @@
 // DeepSeek Harness, whose ACP app runs on keys that code flower stores for it.
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { exists, InvalidRequest, readText, requireString, writePrivate } from '../support.js';
+import { exists, InvalidRequest, isKeyPlaceholder, readText, requireString, writePrivate } from '../support.js';
 
 export const OPENAI_COMPAT_PROVIDER = 'codeflower-openai-compat';
 const ENDPOINT_PATCH = 'codeflower-endpoint.patch.yml';
@@ -8,6 +10,11 @@ const ENDPOINT_PATCH = 'codeflower-endpoint.patch.yml';
 const DEFAULT_MODEL_PATCH = 'codeflower-default-model.patch.yml';
 const LAST_MODEL = 'codeflower-model.json';
 const DEEPSEEK_PROVIDER = 'deepseek-official';
+// The key of the app config's endpoint (base_url), in dsh's environment only:
+// not the Manage view's variable, whose key is for the route saved there.
+const CONFIG_ENDPOINT_KEY = 'CODEFLOWER_ENDPOINT_API_KEY';
+// An endpoint that takes no key gets this one, as dsh needs one.
+const NO_KEY = 'none';
 // Reports dsh's token counts to the bridge, in the image.
 const USAGE_PATCH = '/opt/codeflower/dsh-usage/cordis.patch.yml';
 const DEFAULT_REASONING_EFFORTS = ['low', 'medium', 'high'];
@@ -23,7 +30,7 @@ function effortMap(efforts) {
 
 // A Cordis patch overlay that adds the OpenAI-compatible route to dsh. It names
 // the key only by environment reference; JSON is valid YAML.
-export function dshEndpointPatch(route) {
+export function dshEndpointPatch(route, apiKeyEnv = 'CODEFLOWER_OPENAI_COMPAT_API_KEY') {
   return [
     {
       id: 'llm-pi-ai',
@@ -33,7 +40,7 @@ export function dshEndpointPatch(route) {
             displayName: 'OpenAI-compatible',
             api: 'openai-completions',
             baseURL: route.baseURL,
-            apiKeyEnv: 'CODEFLOWER_OPENAI_COMPAT_API_KEY',
+            apiKeyEnv,
             ...ROUTE_LIMITS,
             models: route.models.map(({ reasoning, ...model }) => ({
               ...model,
@@ -355,9 +362,32 @@ function setEnvLine(text, name, value) {
   return `${lines.join('\n')}\n`;
 }
 
-export default function dsh({ home, launch, nodePath, modules }) {
+export default function dsh({ descriptor, home, launch, nodePath, modules }) {
   // In the image only; tests start a fake agent without it.
   const usagePatch = modules ? USAGE_PATCH : undefined;
+  const env = { ...descriptor?.env };
+  // The app config's endpoint (useEndpoint), its key (provideKey) and the key
+  // proxy's address (useKeyProxy): a route for this run only, in place of the
+  // one saved in the Manage view, which stays as it is.
+  let endpoint;
+  let proxyURL;
+  /** The run's route patch, in the container's /tmp; its models are the config's, else those the endpoint lists. */
+  async function runRoute() {
+    const baseURL = proxyURL ?? endpoint.baseURL;
+    let models = endpoint.models?.length ? endpoint.models.map(routeModel) : undefined;
+    if (!models) {
+      try {
+        models = await listEndpointModels({ baseURL, apiKey: env[CONFIG_ENDPOINT_KEY] === NO_KEY ? '' : env[CONFIG_ENDPOINT_KEY] });
+      } catch (error) {
+        throw new Error(`${error.message}; list the models under agents.dsh.models in the app's config`);
+      }
+      if (!models.length) throw new Error(`${endpoint.baseURL}/models lists no models: list them under agents.dsh.models in the app's config`);
+    }
+    const path = join(tmpdir(), `codeflower-dsh-endpoint-${randomUUID()}.patch.yml`);
+    const route = { baseURL, models, reasoningEfforts: DEFAULT_REASONING_EFFORTS };
+    await writePrivate(path, `${JSON.stringify(dshEndpointPatch(route, CONFIG_ENDPOINT_KEY), null, 2)}\n`);
+    return { path, models: models.map((model) => model.id) };
+  }
   // The shell tool calls that have not ended, by id.
   const shellCalls = new Set();
 
@@ -374,17 +404,19 @@ export default function dsh({ home, launch, nodePath, modules }) {
     return { ...params, apiKey: (await savedKey(params?.baseURL)) ?? '' };
   }
   return {
+    env,
     async command() {
       const command = [nodePath, launch, '--profile', 'codeflower'];
-      const endpointPatch = home ? join(home, ENDPOINT_PATCH) : undefined;
-      const hasRoute = Boolean(endpointPatch) && (await exists(endpointPatch));
+      const configured = endpoint ? await runRoute() : undefined;
+      const endpointPatch = configured?.path ?? (home ? join(home, ENDPOINT_PATCH) : undefined);
+      const hasRoute = Boolean(configured) || (Boolean(endpointPatch) && (await exists(endpointPatch)));
       if (hasRoute) {
-        await updateSavedRoute(endpointPatch);
+        if (!configured) await updateSavedRoute(endpointPatch);
         command.push('--patch', endpointPatch);
       }
       if (home) {
         const deepseek = /^DEEPSEEK_API_KEY=./m.test(await readText(join(home, '.env')));
-        const models = hasRoute ? await routeModels(endpointPatch) : [];
+        const models = configured ? configured.models : hasRoute ? await routeModels(endpointPatch) : [];
         const last = await readLastModel(join(home, LAST_MODEL));
         const usable = (choice) =>
           (choice?.provider === DEEPSEEK_PROVIDER && deepseek) || (choice?.provider === OPENAI_COMPAT_PROVIDER && models.includes(choice.model));
@@ -450,12 +482,47 @@ export default function dsh({ home, launch, nodePath, modules }) {
       return 'api_key';
     },
     async signedIn() {
-      const env = home ? await readText(join(home, '.env')) : '';
-      return /^(DEEPSEEK_API_KEY|CODEFLOWER_OPENAI_COMPAT_API_KEY)=./m.test(env);
+      if (endpoint) return true;
+      const saved = home ? await readText(join(home, '.env')) : '';
+      return /^(DEEPSEEK_API_KEY|CODEFLOWER_OPENAI_COMPAT_API_KEY)=./m.test(saved);
     },
-    // The app config's key goes where setCredentials puts it.
+    // The app config's endpoint of the user's own (base_url, models).
+    useEndpoint(value) {
+      if (typeof value.baseURL !== 'string' || !value.baseURL) return;
+      endpoint = {
+        baseURL: requireBaseURL(value.baseURL, 'base_url'),
+        ...(Array.isArray(value.models) ? { models: value.models.filter((model) => typeof model === 'string' && model) } : {})
+      };
+      env[CONFIG_ENDPOINT_KEY] = NO_KEY;
+    },
+    // The app config's key: the endpoint's, in dsh's environment only, else
+    // DeepSeek's, where setCredentials puts it.
     async provideKey(key) {
+      if (endpoint) {
+        env[CONFIG_ENDPOINT_KEY] = key;
+        // A placeholder of an earlier run for DeepSeek would only fail now.
+        await this.forgetPlaceholder();
+        return undefined;
+      }
       await this.setCredentials({ deepseekApiKey: key });
+    },
+    // The app's key proxy holds the key: the run's route goes there, or dsh's
+    // DeepSeek route (its web tools take the same origin, with /v1/tools,
+    // where the proxy knows the placeholder).
+    useKeyProxy(url) {
+      if (endpoint) proxyURL = url;
+      else env.DEEPSEEK_BASE_URL = `${url}/anthropic`;
+    },
+    // With no key in the app's config, a placeholder stored by an earlier run
+    // goes (isKeyPlaceholder), so that the Manage view asks for a key.
+    async forgetPlaceholder() {
+      if (!home) return false;
+      const file = join(home, '.env');
+      const text = await readText(file);
+      if (!isKeyPlaceholder(envValue(text, 'DEEPSEEK_API_KEY'))) return false;
+      const lines = text.split('\n').filter((line) => line && !line.startsWith('DEEPSEEK_API_KEY='));
+      await writePrivate(file, lines.length ? `${lines.join('\n')}\n` : '');
+      return true;
     },
     // The keys there are, and the route to edit, without its key.
     async credentials() {
@@ -463,7 +530,9 @@ export default function dsh({ home, launch, nodePath, modules }) {
       const route = home ? await savedRoute(join(home, ENDPOINT_PATCH)) : undefined;
       return {
         deepseekKey: Boolean(envValue(env, 'DEEPSEEK_API_KEY')),
-        ...(route ? { openaiCompatible: { ...route, hasKey: Boolean(envValue(env, 'CODEFLOWER_OPENAI_COMPAT_API_KEY')) } } : {})
+        ...(route ? { openaiCompatible: { ...route, hasKey: Boolean(envValue(env, 'CODEFLOWER_OPENAI_COMPAT_API_KEY')) } } : {}),
+        // The app config's endpoint, which takes the saved route's place in this run.
+        ...(endpoint ? { fromConfig: { baseURL: endpoint.baseURL } } : {})
       };
     },
     // What an OpenAI-compatible endpoint serves, to choose the route's models from.

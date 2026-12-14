@@ -1,6 +1,7 @@
 // Helpers for agents' hooks: reading and writing the files in their homes.
-import { access, mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 export class InvalidRequest extends Error {
@@ -55,6 +56,27 @@ export async function writePrivate(path, content) {
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(temporary, content, { flag: 'wx', mode: 0o600 });
   await rename(temporary, path);
+}
+
+// The app's key proxy sends a placeholder in the key's place
+// (sk-ant-api03-cfproxy-…, sk-cfproxy-…), which works only through it, in its
+// run. One left in an agent's files after the config's key is gone would fail
+// against the provider, so the agents forget it (forgetPlaceholder).
+export function isKeyPlaceholder(key) {
+  return typeof key === 'string' && /-cfproxy-[0-9a-f]+$/.test(key);
+}
+
+// A folder of its own in the container's /tmp with one script, `name`, that
+// runs `command` with the arguments it is given: the shell terminal puts it
+// first on its PATH (CODEFLOWER_SHELL_PATH), where an agent needs settings on
+// its command line.
+export async function writeShellWrapper(name, command) {
+  const folder = join(tmpdir(), `codeflower-shell-${randomUUID()}`);
+  const quote = (word) => `'${String(word).replaceAll("'", `'\\''`)}'`;
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  await writeFile(join(folder, name), `#!/bin/sh\nexec ${command.map(quote).join(' ')} "$@"\n`, { mode: 0o700 });
+  await chmod(join(folder, name), 0o700);
+  return folder;
 }
 
 export function requireString(value, label) {

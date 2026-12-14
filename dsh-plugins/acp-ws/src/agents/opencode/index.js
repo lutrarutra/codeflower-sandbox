@@ -5,6 +5,7 @@
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
+import { listEndpointModels } from '../dsh/index.js';
 import { exists, readText, writePrivate } from '../support.js';
 import { watchEvents } from './events.js';
 
@@ -16,6 +17,27 @@ const MODE_MODELS = 'codeflower-models.json';
 const DEFAULT_MODE = 'build';
 const CONFIG_FILES = ['opencode.json', 'opencode.jsonc'];
 const SERVER_HOST = '127.0.0.1';
+// The config's key, which OpenCode's inline config names (OPENCODE_CONFIG_CONTENT).
+const KEY_VARIABLE = 'CODEFLOWER_OPENCODE_API_KEY';
+// The provider of an endpoint of the user's own that the config gives no name.
+const OWN_PROVIDER = 'codeflower';
+
+/**
+ * OpenCode's inline config for the app config's provider or endpoint:
+ * OPENCODE_CONFIG_CONTENT, which OpenCode puts over its config files and its
+ * logins (auth.json), only in its environment. The key is named by
+ * {env:…}; baseURL is the key proxy's address when the app keeps the key.
+ * An endpoint of the user's own that is not one of OpenCode's providers is an
+ * OpenAI-compatible provider with the models given (models).
+ */
+export function inlineConfig({ endpoint, known, key, baseURL, models }) {
+  const options = { ...(baseURL ? { baseURL } : {}), ...(key ? { apiKey: `{env:${KEY_VARIABLE}}` } : {}) };
+  const listed = models?.length ? { models: Object.fromEntries(models.map((model) => [model.id, model.name ? { name: model.name } : {}])) } : {};
+  const provider = endpoint.baseURL && !known
+    ? { npm: '@ai-sdk/openai-compatible', name: endpoint.provider || 'OpenAI-compatible', options, ...listed }
+    : { options, ...listed };
+  return { provider: { [endpoint.provider || OWN_PROVIDER]: provider } };
+}
 
 export default function opencode({ descriptor, home, launch, nodePath, environment = {} }) {
   // Its sessions are in one SQLite database, which goes into its home with its
@@ -31,6 +53,25 @@ export default function opencode({ descriptor, home, launch, nodePath, environme
   // port and password, so the terminal UI (`opencode attach`) joins the same
   // server and both show the same chats live.
   let server;
+  // The app config's provider or endpoint (useEndpoint), its key (provideKey)
+  // and the key proxy's address (useKeyProxy), for OpenCode's inline config.
+  let endpoint;
+  let key;
+  let proxyURL;
+  const known = () => Boolean(descriptor.keyProxy?.providers?.[endpoint?.provider]);
+  async function configure() {
+    if (!endpoint) return;
+    const baseURL = proxyURL ?? endpoint.baseURL;
+    let models = endpoint.models?.map((id) => ({ id }));
+    if (!models?.length && endpoint.baseURL && !known()) {
+      // Those it serves, which the user did not list.
+      models = await listEndpointModels({ baseURL, apiKey: key ?? '' }).catch((error) => {
+        process.stderr.write(`OpenCode: ${error.message}; list them under agents.opencode.models in the app's config\n`);
+        return [];
+      });
+    }
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(inlineConfig({ endpoint, known: known(), key, baseURL, models }));
+  }
   // What a change of setting means for the models saved by mode (followSetting).
   async function followMode({ configId, value, configOptions }) {
     if (!modeModels || typeof value !== 'string') return undefined;
@@ -55,6 +96,7 @@ export default function opencode({ descriptor, home, launch, nodePath, environme
   return {
     // Tests start a fake agent script in its place.
     async command() {
+      await configure();
       server = { url: `http://${SERVER_HOST}:${await freePort()}`, password: randomBytes(24).toString('base64url') };
       env.OPENCODE_SERVER_PASSWORD = server.password;
       return run('acp', '--hostname', SERVER_HOST, '--port', new URL(server.url).port);
@@ -68,6 +110,7 @@ export default function opencode({ descriptor, home, launch, nodePath, environme
     // `codeflower tui`: its terminal UI alone, with a server of its own. It
     // lists its sessions itself (pick), so only the last or a named one is opened.
     async soloCommand({ resume }) {
+      await configure();
       return run(...(resume === 'last' ? ['--continue'] : resume && resume !== 'pick' ? ['--session', resume] : []));
     },
     // The chat its terminal UI changed last, in its database.
@@ -96,13 +139,40 @@ export default function opencode({ descriptor, home, launch, nodePath, environme
       modeModelsQueue = result.catch(() => {});
       return result;
     },
-    // A key alone does not say whose it is, among OpenCode's providers.
-    async provideKey() {
-      return "OpenCode needs to know the key's provider: sign in from the chat (Sign in…) instead";
+    // The config's provider (agents.opencode.provider) or endpoint of the
+    // user's own (base_url, models).
+    useEndpoint(value) {
+      endpoint = {
+        ...(typeof value.provider === 'string' && value.provider ? { provider: value.provider } : {}),
+        ...(typeof value.baseURL === 'string' && value.baseURL ? { baseURL: value.baseURL } : {}),
+        ...(Array.isArray(value.models) ? { models: value.models.filter((model) => typeof model === 'string' && model) } : {})
+      };
+      if (!endpoint.provider && !endpoint.baseURL) endpoint = undefined;
+    },
+    // A key alone does not say whose it is, among OpenCode's providers: with
+    // the config's provider or endpoint it goes into OpenCode's environment,
+    // and its inline config names it; nothing goes into its files.
+    async provideKey(value) {
+      if (!endpoint) {
+        return "OpenCode needs to know the key's provider: set agents.opencode.provider (or base_url) in the app's config, or sign in from the chat (Sign in…)";
+      }
+      key = value;
+      env[KEY_VARIABLE] = value;
+      return undefined;
+    },
+    // The app's key proxy holds the key: OpenCode calls the provider there.
+    useKeyProxy(url) {
+      proxyURL = url;
+    },
+    // The same for `opencode` typed in the sandbox's shell terminal.
+    async shellEnvironment() {
+      await configure();
+      return env.OPENCODE_CONFIG_CONTENT ? { OPENCODE_CONFIG_CONTENT: env.OPENCODE_CONFIG_CONTENT, [KEY_VARIABLE]: env[KEY_VARIABLE] ?? '' } : {};
     },
     // A login or key it stored, or a provider of the user's own in its config
     // (e.g. vLLM on the cluster), which may need neither.
     async signedIn() {
+      if (endpoint) return true;
       if (!home) return false;
       return (
         (await storedCredential(join(home, DATABASE))) || (await savedKey(authFile)) || (await configuredProvider(home))

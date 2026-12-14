@@ -81,7 +81,7 @@ function window(address) {
   return self;
 }
 
-async function startTestBridge(t) {
+async function startTestBridge(t, options = {}) {
   // Real, so the paths the bridge resolves match (macOS links /var to /private/var).
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'codeflower-chat-terminals-')));
   const environment = { ...process.env, CODEFLOWER_TOKEN: token, CLAUDE_CONFIG_DIR: join(directory, 'claude') };
@@ -103,6 +103,7 @@ async function startTestBridge(t) {
     }
   };
   const bridge = await startBridge({
+    ...options,
     host: '127.0.0.1',
     advertiseHost: 'localhost',
     token,
@@ -262,7 +263,8 @@ test("opens the agent's terminal UI on a chat, which outlives the window, and on
 });
 
 test("opens the user's shell in the workspace, without the worker's token, which outlives the window", async (t) => {
-  const { bridge, workspace } = await startTestBridge(t);
+  // And what the key proxy gives agents typed there (shellEnvironment).
+  const { bridge, workspace } = await startTestBridge(t, { shellEnvironment: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:40000/claude' } });
   const page = await open(t, bridge);
   assert.equal((await page.call('_codeflower/status')).capabilities.shellTerminals, true);
   const started = await page.call('_codeflower/terminal/start', { kind: 'shell', columns: 90, rows: 25 });
@@ -272,8 +274,8 @@ test("opens the user's shell in the workspace, without the worker's token, which
   assert.equal(listed.kind, 'shell');
   assert.equal(listed.sessionKey, undefined);
 
-  await page.call('_codeflower/terminal/input', { terminalId: started.terminalId, data: 'echo "in [$PWD] token [$CODEFLOWER_TOKEN] $((6 * 7))"\r' });
-  await page.printed(started.terminalId, new RegExp(`in \\[${workspace}\\] token \\[\\] 42`));
+  await page.call('_codeflower/terminal/input', { terminalId: started.terminalId, data: 'echo "in [$PWD] token [$CODEFLOWER_TOKEN] $((6 * 7)) via [$ANTHROPIC_BASE_URL]"\r' });
+  await page.printed(started.terminalId, new RegExp(`in \\[${workspace}\\] token \\[\\] 42 via \\[http://127.0.0.1:40000/claude\\]`));
   // The size is the terminal's, not variables that would hold curses programs at the first one.
   await page.call('_codeflower/terminal/resize', { terminalId: started.terminalId, columns: 120, rows: 40 });
   await page.call('_codeflower/terminal/input', { terminalId: started.terminalId, data: 'echo "size [$(stty size)] env [$(env | grep -cE \'^(COLUMNS|LINES)=\')]"\r' });

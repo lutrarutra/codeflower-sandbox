@@ -20,6 +20,8 @@ export { InvalidRequest };
 
 // Where the app passes the API keys from its config: JSON, by agent.
 export const PROVIDED_KEYS_VARIABLE = 'CODEFLOWER_API_KEYS';
+// What those keys are for, where an agent has no one provider (useEndpoint).
+export const ENDPOINTS_VARIABLE = 'CODEFLOWER_AGENT_ENDPOINTS';
 
 const AGENTS_DIRECTORY = join(dirname(fileURLToPath(import.meta.url)), 'agents');
 

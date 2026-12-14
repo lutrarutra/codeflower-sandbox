@@ -429,10 +429,24 @@ test('describes every built-in agent completely', async () => {
     for (const path of Object.keys(descriptor.files ?? {})) assert.ok(!path.startsWith('/') && !path.includes('..'), path);
     // The key proxy's one destination for the agent: an https origin of one of its providers.
     if (descriptor.keyProxy) {
-      const upstream = new URL(descriptor.keyProxy.upstream);
-      assert.equal(upstream.protocol, 'https:', descriptor.id);
-      assert.equal(upstream.origin, descriptor.keyProxy.upstream, descriptor.id);
-      assert.ok(descriptor.providerHosts.includes(upstream.hostname), descriptor.id);
+      // The proxy's destinations: the agent's one provider, or those of its
+      // providers it carries, each an https URL of a host the agent names.
+      const { upstream: one, providers = {}, ...rest } = descriptor.keyProxy;
+      assert.deepEqual(rest, {}, descriptor.id);
+      assert.ok(Boolean(one) !== Boolean(Object.keys(providers).length), descriptor.id);
+      for (const address of [one, ...Object.values(providers)].filter(Boolean)) {
+        const upstream = new URL(address);
+        assert.equal(upstream.protocol, 'https:', descriptor.id);
+        assert.equal(`${upstream.origin}${upstream.pathname === '/' ? '' : upstream.pathname}`, address, descriptor.id);
+        assert.ok(descriptor.providerHosts.includes(upstream.hostname), `${descriptor.id}: ${address}`);
+      }
+    }
+    if (descriptor.endpoint) {
+      const { baseURL, provider, ...rest } = descriptor.endpoint;
+      assert.deepEqual(rest, {}, descriptor.id);
+      assert.ok(baseURL === true || provider === true, descriptor.id);
+      // Of many providers: the proxy carries some of them.
+      if (provider) assert.ok(Object.keys(descriptor.keyProxy?.providers ?? {}).length, descriptor.id);
     }
   }
 });

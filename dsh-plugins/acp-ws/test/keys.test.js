@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,7 +8,8 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { CREDENTIAL_VARIABLES, PROVIDED_KEYS_VARIABLE, createAgents } from '../src/agents.js';
-import { useKeyProxy } from '../src/egress.js';
+import { shellKeyEnvironment, useKeyProxy } from '../src/egress.js';
+import { isKeyPlaceholder } from '../src/agents/support.js';
 
 async function setup(t) {
   const directory = await mkdtemp(join(tmpdir(), 'codeflower-keys-'));
@@ -248,4 +250,143 @@ test('an agent whose own sign-in was kept calls its provider as before, without 
   useKeyProxy(agents, ['claude', 'codex'], stored, 40000);
   assert.equal(agents.claude.env.ANTHROPIC_BASE_URL, undefined);
   assert.equal(JSON.parse(agents.codex.env.CODEX_CONFIG).openai_base_url, 'http://127.0.0.1:40000/codex/v1');
+});
+
+test("an agent typed in the shell terminal calls through the key proxy too: Claude Code's variable, Codex's wrapper", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'codeflower-keys-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const agents = createAgents({ nodePath: 'echo', modules: '/m', environment: { CODEX_HOME: directory, CLAUDE_CONFIG_DIR: directory } });
+  const stored = new Set(['claude', 'codex']);
+  assert.deepEqual(await shellKeyEnvironment(agents, ['claude', 'codex'], stored), {});
+  useKeyProxy(agents, ['claude', 'codex'], stored, 40000);
+  const environment = await shellKeyEnvironment(agents, ['claude', 'codex'], stored);
+  assert.equal(environment.ANTHROPIC_BASE_URL, 'http://127.0.0.1:40000/claude');
+  t.after(() => rm(environment.CODEFLOWER_SHELL_PATH, { recursive: true, force: true }));
+  const run = spawnSync(join(environment.CODEFLOWER_SHELL_PATH, 'codex'), ["it's", 'exec'], { encoding: 'utf8' });
+  assert.equal(run.stdout, `/m/@openai/codex/bin/codex.js -c openai_base_url="http://127.0.0.1:40000/codex/v1" it's exec\n`);
+});
+
+test("with no key in the config, the key proxy's placeholder goes from each agent's files, and real keys stay", async (t) => {
+  const { agents, environment } = await setup(t);
+  await agents.claude.provideKey('sk-ant-api03-cfproxy-0a1b');
+  await agents.codex.provideKey('sk-cfproxy-0a1b');
+  await agents.dsh.setCredentials({ deepseekApiKey: 'sk-cfproxy-0a1b' });
+  await writeFile(join(environment.DSH_HOME, '.env'), `${await readFile(join(environment.DSH_HOME, '.env'), 'utf8')}OTHER=1\n`);
+  for (const name of ['claude', 'codex', 'dsh']) assert.equal(await agents[name].forgetPlaceholder(), true, name);
+  assert.deepEqual(JSON.parse(await readFile(join(environment.CLAUDE_CONFIG_DIR, 'settings.json'), 'utf8')), { env: {} });
+  assert.equal(await agents.codex.signedIn(), false);
+  assert.equal(await readFile(join(environment.DSH_HOME, '.env'), 'utf8'), 'OTHER=1\n');
+  assert.equal(await agents.claude.signedIn(), false);
+
+  await agents.claude.provideKey('sk-ant-api03-real');
+  await agents.codex.provideKey('sk-real');
+  await agents.dsh.provideKey('sk-real');
+  for (const name of ['claude', 'codex', 'dsh']) assert.equal(await agents[name].forgetPlaceholder(), false, name);
+  assert.equal(await agents.codex.signedIn(), true);
+  assert.equal(await agents.claude.authKind(), 'api_key');
+});
+
+test('tells placeholders from keys', () => {
+  assert.ok(isKeyPlaceholder('sk-ant-api03-cfproxy-0123abcd'));
+  assert.ok(isKeyPlaceholder('sk-cfproxy-0123abcd'));
+  assert.ok(!isKeyPlaceholder('sk-ant-api03-cfproxy-'));
+  assert.ok(!isKeyPlaceholder('sk-real-cfproxy-key-xyz'));
+  assert.ok(!isKeyPlaceholder(undefined));
+});
+
+// An OpenAI-compatible endpoint that lists one model, and the key it was asked with.
+async function modelsServer(t) {
+  const seen = [];
+  const server = createServer((request, response) => {
+    seen.push({ url: request.url, authorization: request.headers.authorization });
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ data: [{ id: 'qwen3-coder', context_length: 131072 }] }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  return { url: `http://127.0.0.1:${server.address().port}/v1`, seen };
+}
+
+test("OpenCode takes the config's key for the provider it names, in its environment only, and through the key proxy", async (t) => {
+  const { agents, environment } = await setup(t);
+  const home = join(environment.DSH_HOME, '..', 'opencode');
+  const opencode = createAgents({ nodePath: 'node', launch: { opencode: 'x' }, environment: { OPENCODE_CONFIG_DIR: home } }).opencode;
+  assert.match(await opencode.provideKey('sk-or'), /agents\.opencode\.provider/);
+  opencode.useEndpoint({ provider: 'openrouter' });
+  assert.equal(await opencode.provideKey('sk-cfproxy-0a1b'), undefined);
+  opencode.useKeyProxy('http://127.0.0.1:40000/opencode');
+  await opencode.command();
+  assert.equal(opencode.env.CODEFLOWER_OPENCODE_API_KEY, 'sk-cfproxy-0a1b');
+  assert.deepEqual(JSON.parse(opencode.env.OPENCODE_CONFIG_CONTENT), {
+    provider: { openrouter: { options: { baseURL: 'http://127.0.0.1:40000/opencode', apiKey: '{env:CODEFLOWER_OPENCODE_API_KEY}' } } }
+  });
+  assert.equal(await opencode.signedIn(), true);
+  assert.deepEqual((await opencode.shellEnvironment()).CODEFLOWER_OPENCODE_API_KEY, 'sk-cfproxy-0a1b');
+  // Nothing in its files.
+  await assert.rejects(stat(join(home, 'opencode.jsonc')));
+  assert.ok(agents.claude);
+});
+
+test('OpenCode takes an endpoint of your own as an OpenAI-compatible provider, with the models it lists', async (t) => {
+  const { url, seen } = await modelsServer(t);
+  const opencode = createAgents({ nodePath: 'node', launch: { opencode: 'x' }, environment: {} }).opencode;
+  opencode.useEndpoint({ baseURL: url });
+  await opencode.provideKey('sk-real');
+  await opencode.command();
+  assert.deepEqual(JSON.parse(opencode.env.OPENCODE_CONFIG_CONTENT), {
+    provider: {
+      codeflower: {
+        npm: '@ai-sdk/openai-compatible',
+        name: 'OpenAI-compatible',
+        options: { baseURL: url, apiKey: '{env:CODEFLOWER_OPENCODE_API_KEY}' },
+        models: { 'qwen3-coder': {} }
+      }
+    }
+  });
+  assert.deepEqual(seen, [{ url: '/v1/models', authorization: 'Bearer sk-real' }]);
+
+  // A provider OpenCode knows, at another URL, with the models the config lists; no key.
+  const gateway = createAgents({ nodePath: 'node', launch: { opencode: 'x' }, environment: {} }).opencode;
+  gateway.useEndpoint({ provider: 'anthropic', baseURL: 'https://gateway.example.org/v1', models: ['claude-x'] });
+  await gateway.command();
+  assert.deepEqual(JSON.parse(gateway.env.OPENCODE_CONFIG_CONTENT), {
+    provider: { anthropic: { options: { baseURL: 'https://gateway.example.org/v1' }, models: { 'claude-x': {} } } }
+  });
+});
+
+test("dsh takes the config's endpoint for this run only, with its key in its environment, and leaves the saved route", async (t) => {
+  const { agents, environment } = await setup(t);
+  const { url, seen } = await modelsServer(t);
+  await agents.dsh.setCredentials({ openaiCompatible: { baseURL: 'https://saved.example.org/v1', models: ['saved'], apiKey: 'sk-saved' } });
+  await agents.dsh.setCredentials({ deepseekApiKey: 'sk-cfproxy-0a1b' });
+  const saved = await readFile(join(environment.DSH_HOME, 'codeflower-endpoint.patch.yml'), 'utf8');
+  agents.dsh.useEndpoint({ baseURL: url });
+  assert.equal(await agents.dsh.provideKey('sk-cfproxy-ffff'), undefined);
+  // The key proxy's address, which the fake endpoint stands in for.
+  const proxy = url.replace(/\/v1$/, '/dsh');
+  agents.dsh.useKeyProxy(proxy);
+  const command = await agents.dsh.command();
+  const patch = command[command.indexOf('--patch') + 1];
+  t.after(() => rm(patch, { force: true }));
+  assert.ok(patch.startsWith(tmpdir()), patch);
+  const provider = JSON.parse(await readFile(patch, 'utf8'))[0].config.providers['codeflower-openai-compat'];
+  assert.equal(provider.baseURL, proxy);
+  assert.equal(provider.apiKeyEnv, 'CODEFLOWER_ENDPOINT_API_KEY');
+  assert.deepEqual(provider.models.map((model) => [model.id, model.contextWindow]), [['qwen3-coder', 131072]]);
+  // Its models are listed through the key proxy, with the placeholder.
+  assert.deepEqual(seen, [{ url: '/dsh/models', authorization: 'Bearer sk-cfproxy-ffff' }]);
+  assert.equal(agents.dsh.env.CODEFLOWER_ENDPOINT_API_KEY, 'sk-cfproxy-ffff');
+  assert.equal(agents.dsh.env.DEEPSEEK_BASE_URL, undefined);
+  assert.equal(await readFile(join(environment.DSH_HOME, 'codeflower-endpoint.patch.yml'), 'utf8'), saved);
+  const dotenv = await readFile(join(environment.DSH_HOME, '.env'), 'utf8');
+  assert.doesNotMatch(dotenv, /cfproxy|DEEPSEEK_API_KEY/);
+  assert.match(dotenv, /^CODEFLOWER_OPENAI_COMPAT_API_KEY=sk-saved$/m);
+  assert.deepEqual((await agents.dsh.credentials()).fromConfig, { baseURL: url });
+});
+
+test("with the key proxy, dsh calls DeepSeek at the proxy's address, whose origin its web tools take too", async (t) => {
+  const { agents } = await setup(t);
+  assert.equal(await agents.dsh.provideKey('sk-cfproxy-0a1b'), undefined);
+  agents.dsh.useKeyProxy('http://127.0.0.1:40000/dsh');
+  assert.equal(agents.dsh.env.DEEPSEEK_BASE_URL, 'http://127.0.0.1:40000/dsh/anthropic');
 });
