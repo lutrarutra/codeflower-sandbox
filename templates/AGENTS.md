@@ -124,6 +124,9 @@ its tools are missing, follow the codeflower-mcp skill.
 <!-- part:install -->
 You manage the environment yourself: install what the analysis needs, without asking.
 
+- Earlier chats on this project may have installed it: check `conda env list` and `/codeflower-state/env/venvs`
+  first. Never `conda create` over an existing environment, which another chat may be using: add to it
+  (`conda install -n <name>`) or use a new name.
 - Python packages: `uv pip install <package>` (fast) or `pip install <package>`, into the active virtual
   environment `/codeflower-state/env/venv`, which is first on `PATH`.
 - For a separate Python environment, create a project-local venv with

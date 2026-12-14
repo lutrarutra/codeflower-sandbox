@@ -232,6 +232,17 @@ test('a task that stays unfinished wraps up and ends unmet after its rounds', as
   assert.match(prompts[4].prompt[0].text, /storyteller check reports\/task\.html/);
 });
 
+test('the wrap-up clears the goal first where the agent can', async (t) => {
+  const { root, result } = await run(t, { task: 'task: never done' }, { goal: { maxLength: 4000, clear: '/goal clear' } });
+  assert.equal(result.status, 'unmet');
+  assert.equal(result.wrapUp.reason, 'rounds');
+  const prompts = (await transcript(root, result.sessionKey)).filter((entry) => entry.kind === 'prompt');
+  // Goal, status check, goal again, status check, clear, wrap-up, status check.
+  assert.equal(prompts.length, 7);
+  assert.equal(prompts[4].prompt[0].text, '/goal clear');
+  assert.match(prompts[5].prompt[0].text, /^This run is out of rounds\. Do not start new work/);
+});
+
 test('a task whose time is almost up is cut short and wraps up', async (t) => {
   const { root, result, printed } = await run(t, { task: 'task: hang, never done', report: false }, undefined, {
     attempt: { wrapUpAt: new Date(Date.now() + 300).toISOString() }

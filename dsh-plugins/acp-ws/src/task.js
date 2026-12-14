@@ -825,6 +825,13 @@ export async function runTask({
     onWrapUp?.(wrapUp.reason);
     if (attached) progressEvent('wrap-up', { reason: wrapUp.reason });
     else out.write(`\n━━ wrapping up: ${wrapUp.reason === 'time' ? 'the time is almost up' : wrapUp.reason === 'interrupt' ? 'interrupted' : 'out of rounds'}\n`);
+    // A goal the agent still pursues would send it back to work after the
+    // wrap-up's turn, against the wrap-up's "no new work": clear it first
+    // where the agent can (a continued session may hold an earlier one).
+    if (agent.goal?.clear) {
+      const cleared = await prompt(agent.goal.clear, 'Wrapping up');
+      if (isCancelled() || cleared.stopReason === 'cancelled') return await cancelled(cleared.stopReason);
+    }
     const work = await prompt(wrapUpPrompt(templates.wrapUp, task, wrapUp.reason), 'Wrapping up');
     if (isCancelled() || work.stopReason === 'cancelled') return await cancelled(work.stopReason);
     if (work.stopReason !== 'end_turn') {

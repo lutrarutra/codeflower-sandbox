@@ -462,7 +462,7 @@ test("the executor's instructions take AGENTS.md's marked parts word for word, a
   // Nothing of what an executor does not do.
   assert.doesNotMatch(text, /codeflower-roots|storyteller|## First messages|codeflower-browser|codeflower-chat /);
   const lines = text.split('\n').length;
-  assert.ok(lines < 230, `EXECUTOR.md resolves to ${lines} lines`);
+  assert.ok(lines < 235, `EXECUTOR.md resolves to ${lines} lines`);
   assert.ok(lines < agents.split('\n').length * 0.7);
   assert.throws(() => resolveIncludes('<!-- include AGENTS.md#nowhere -->', { 'AGENTS.md': agents }), /no part nowhere/);
 });
