@@ -19,9 +19,16 @@ const TURN_END = { completed: 'end_turn', stopped: 'cancelled', failed: 'error' 
 const BASH_MAX_TIMEOUT_MS = String(7 * 24 * 60 * 60_000);
 
 export default function claude({ descriptor, home, modules, environment }) {
+  // The user's own BASH_MAX_TIMEOUT_MS (the worker's environment) wins.
+  const env = { ...(environment?.BASH_MAX_TIMEOUT_MS ? {} : { BASH_MAX_TIMEOUT_MS }), ...descriptor.env };
   return {
-    // The user's own BASH_MAX_TIMEOUT_MS (the worker's environment) wins.
-    env: { ...(environment?.BASH_MAX_TIMEOUT_MS ? {} : { BASH_MAX_TIMEOUT_MS }), ...descriptor.env },
+    env,
+    // The app's key proxy (CODEFLOWER_KEY_PROXY) holds the key, and the one
+    // stored is its placeholder: Claude Code calls the API through it. Only
+    // in the environment, so a later run without it calls the API itself.
+    useKeyProxy(url) {
+      env.ANTHROPIC_BASE_URL = url;
+    },
     // Claude Code is not in the image, whose license does not allow passing it
     // on: the app downloads it and binds the SDK into `modules` and the CLI at
     // CLAUDE_CODE_EXECUTABLE. Says what is missing, if anything.

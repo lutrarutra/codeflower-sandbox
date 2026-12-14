@@ -427,6 +427,13 @@ test('describes every built-in agent completely', async () => {
     assert.ok(!descriptor.home.path.startsWith('/') && !descriptor.home.path.includes('..'), descriptor.id);
     assert.ok(descriptor.providerHosts.length > 0, descriptor.id);
     for (const path of Object.keys(descriptor.files ?? {})) assert.ok(!path.startsWith('/') && !path.includes('..'), path);
+    // The key proxy's one destination for the agent: an https origin of one of its providers.
+    if (descriptor.keyProxy) {
+      const upstream = new URL(descriptor.keyProxy.upstream);
+      assert.equal(upstream.protocol, 'https:', descriptor.id);
+      assert.equal(upstream.origin, descriptor.keyProxy.upstream, descriptor.id);
+      assert.ok(descriptor.providerHosts.includes(upstream.hostname), descriptor.id);
+    }
   }
 });
 

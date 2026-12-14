@@ -26,14 +26,25 @@ export default function codex({ descriptor, home, nodePath, modules }) {
   // lets only one app-server write a chat.
   const env = { ...descriptor?.env };
   let socketPath;
+  // The app's key proxy (CODEFLOWER_KEY_PROXY), which Codex reaches with its
+  // openai_base_url setting (it ignores OPENAI_BASE_URL); on the command line
+  // only, so a later run without it calls the API itself.
+  let keyProxy = [];
   return {
     env,
+    // The adapter gives its sessions CODEX_CONFIG; the app-server and the
+    // terminal UI take it with -c.
+    useKeyProxy(url) {
+      const baseURL = `${url}/v1`;
+      keyProxy = ['-c', `openai_base_url=${JSON.stringify(baseURL)}`];
+      env.CODEX_CONFIG = JSON.stringify({ ...JSON.parse(env.CODEX_CONFIG || '{}'), openai_base_url: baseURL });
+    },
     companion: codexCommand
       ? async () => {
           socketPath = join(tmpdir(), `codeflower-codex-${randomBytes(6).toString('hex')}.sock`);
           env.CODEX_PATH = PROXY;
           env.CODEFLOWER_CODEX_SOCKET = socketPath;
-          return { command: [...codexCommand, 'app-server', '--listen', `unix://${socketPath}`], ready: () => listening(socketPath) };
+          return { command: [...codexCommand, ...keyProxy, 'app-server', '--listen', `unix://${socketPath}`], ready: () => listening(socketPath) };
         }
       : undefined,
     // Its terminal UI on a chat, on the shared app-server. It would offer to
@@ -48,6 +59,7 @@ export default function codex({ descriptor, home, nodePath, modules }) {
     soloCommand: codexCommand
       ? async ({ resume }) => [
           ...codexCommand,
+          ...keyProxy,
           '-c',
           'check_for_update_on_startup=false',
           ...(resume === 'last' ? ['resume', '--last'] : resume === 'pick' ? ['resume'] : resume ? ['resume', resume] : [])

@@ -4,7 +4,7 @@ import { AGENT_NAMES, createAgents, PROVIDED_KEYS_VARIABLE } from './agents.js';
 import { readActions } from './actions.js';
 import { MCP_SERVERS_VARIABLE, parseMcpServers } from './mcp.js';
 import { PLUGINS_FETCH_VARIABLE, PLUGINS_VARIABLE, createPlugins, parsePlugins, runFetch } from './plugins.js';
-import { startEgressForwarder } from './egress.js';
+import { readKeyProxy, startEgressForwarder, startKeyForwarder, useKeyProxy } from './egress.js';
 import { PAGE_DIRECTORY } from './page.js';
 import { connectionUrl, pageLink, readyMessage, startBridge } from './server.js';
 import { EXIT_CODES, runTask } from './task.js';
@@ -60,15 +60,29 @@ try {
   throw new Error(`${PROVIDED_KEYS_VARIABLE} is not valid JSON`);
 }
 delete process.env[PROVIDED_KEYS_VARIABLE];
+const storedKeys = new Set();
 for (const [name, key] of Object.entries(providedKeys)) {
   if (!agents[name] || typeof key !== 'string' || !key) continue;
   try {
     const kept = await agents[name].provideKey?.(key);
     if (kept) process.stderr.write(`The API key from the app's config for ${agents[name].label} was not used: ${kept}\n`);
+    else storedKeys.add(name);
   } catch (error) {
     throw new Error(`Could not store the API key from the app's config for ${agents[name].label}: ${error.message}`);
   }
 }
+
+// The key proxy: for the agents it names, the app sent a placeholder in
+// place of the key, which stays with the app. They call their provider
+// through it, at the address of a forwarder to the app; an agent whose own
+// sign-in was kept calls its provider as before.
+const keyProxy = readKeyProxy(process.env);
+const keyForwarder = keyProxy.agents.length
+  ? await startKeyForwarder(keyProxy).catch((error) => {
+      throw new Error(`Could not reach the app's key proxy: ${error.message}`);
+    })
+  : undefined;
+if (keyForwarder) useKeyProxy(agents, keyProxy.agents, storedKeys, keyForwarder.port);
 
 // MCP servers from the app's config. Their env and headers may hold secrets,
 // so the variable leaves the environment too; the bridge gives them to the
@@ -147,6 +161,7 @@ const egress = process.env.CODEFLOWER_EGRESS_SOCKET
 if (FETCH_PLUGINS) {
   const errors = await runFetch(plugins[oneAgent()]);
   egress?.close();
+  keyForwarder?.close();
   process.exit(errors ? 1 : 0);
 }
 
@@ -168,6 +183,7 @@ if (process.env.CODEFLOWER_TUI === '1') {
     process.stderr.write(`${error.message}\n`);
   }
   egress?.close();
+  keyForwarder?.close();
   process.exit(code);
 }
 
@@ -224,6 +240,7 @@ if (process.env.CODEFLOWER_TASK_ATTEMPT_FILE) {
     authOut: process.stderr
   });
   egress?.close();
+  keyForwarder?.close();
   if (result.message) process.stderr.write(`${result.message}\n`);
   process.exit(EXIT_CODES[result.status] ?? 1);
 }
@@ -300,6 +317,7 @@ process.stderr.write(
 let stopping;
 const stop = () => {
   egress?.close();
+  keyForwarder?.close();
   stopping ??= bridge.close().catch((error) => {
     process.stderr.write(`Could not stop ACP WebSocket bridge: ${error.message}\n`);
     process.exitCode = 1;

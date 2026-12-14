@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createAgents } from '../src/agents.js';
-import { startEgressForwarder } from '../src/egress.js';
+import { readKeyProxy, startEgressForwarder, startKeyForwarder } from '../src/egress.js';
 import { agentEnvironment, startBridge } from '../src/server.js';
 
 const fakeAgent = fileURLToPath(new URL('../fixtures/fake-acp.js', import.meta.url));
@@ -97,4 +97,45 @@ test('the agent keeps the proxy settings but not the socket paths', () => {
   assert.equal(environment.CODEFLOWER_MOUNTS, undefined);
   assert.equal(environment.CODEFLOWER_LISTEN_SOCKET, undefined);
   assert.equal(environment.CODEFLOWER_EGRESS_SOCKET, undefined);
+});
+
+test('the key forwarder passes connections to the key proxy, at a socket or an address', async (t) => {
+  const directory = await socketDirectory(t);
+  const socket = join(directory, 'provider.sock');
+  for (const listen of [[socket], [0, '127.0.0.1']]) {
+    const app = createServer((connection) => connection.pipe(connection));
+    app.listen(...listen);
+    await once(app, 'listening');
+    t.after(() => app.close());
+    const target = listen[0] === socket ? { socket } : { address: `127.0.0.1:${app.address().port}` };
+    const forwarder = await startKeyForwarder(target);
+    t.after(() => forwarder.close());
+    // A free port, not the egress proxy's: Apptainer may share the node's loopback.
+    assert.notEqual(forwarder.port, 3128);
+    const client = createConnection({ host: '127.0.0.1', port: forwarder.port });
+    client.end('POST /claude/v1/messages HTTP/1.1\r\n\r\n');
+    let echoed = '';
+    for await (const chunk of client) echoed += chunk;
+    assert.equal(echoed, 'POST /claude/v1/messages HTTP/1.1\r\n\r\n');
+  }
+  await assert.rejects(startKeyForwarder({ address: 'nowhere' }), /HOST:PORT/);
+});
+
+test('the key proxy settings are read once and leave the environment', () => {
+  const environment = { CODEFLOWER_KEY_PROXY: '["claude"]', CODEFLOWER_KEY_ADDRESS: 'host.docker.internal:4242', OTHER: '1' };
+  assert.deepEqual(readKeyProxy(environment), { agents: ['claude'], socket: undefined, address: 'host.docker.internal:4242' });
+  assert.deepEqual(environment, { OTHER: '1' });
+  assert.deepEqual(readKeyProxy({}), { agents: [], socket: undefined, address: undefined });
+  assert.throws(() => readKeyProxy({ CODEFLOWER_KEY_PROXY: '["claude"]' }), /CODEFLOWER_KEY_SOCKET or CODEFLOWER_KEY_ADDRESS/);
+  assert.throws(() => readKeyProxy({ CODEFLOWER_KEY_PROXY: '{"claude":1}' }), /list of agent ids/);
+  assert.throws(() => readKeyProxy({ CODEFLOWER_KEY_PROXY: '[' }), /not valid JSON/);
+});
+
+test('agents never get the key proxy settings', () => {
+  const environment = agentEnvironment({
+    CODEFLOWER_KEY_PROXY: '["claude"]',
+    CODEFLOWER_KEY_SOCKET: '/codeflower-net/provider.sock',
+    CODEFLOWER_KEY_ADDRESS: 'host.docker.internal:4242'
+  }, { ANTHROPIC_BASE_URL: 'http://127.0.0.1:40000/claude' });
+  assert.deepEqual(environment, { ANTHROPIC_BASE_URL: 'http://127.0.0.1:40000/claude' });
 });

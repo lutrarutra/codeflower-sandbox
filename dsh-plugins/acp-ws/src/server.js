@@ -16,6 +16,7 @@ import { hookSettings, tailTranscript, transcriptPath } from './agents/claude/mi
 import { createSessionInfo } from './session-info.js';
 import { categoryOf, createLastChoices, newChatSettings, nextChange, settingsOf } from './chat-settings.js';
 import { CREDENTIAL_VARIABLES, InvalidRequest, terminalAuthCommand } from './agents.js';
+import { KEY_PROXY_VARIABLES } from './egress.js';
 import { readCodexLimits } from './codex-limits.js';
 import { auditTranscript } from './audit.js';
 import { listDirectory, readClientFile, resolveFile, saveReportComments, startShowServer, writeClientFile } from './files.js';
@@ -264,6 +265,7 @@ export function agentEnvironment(environment, harnessEnvironment = {}) {
   delete result.CODEFLOWER_LISTEN_SOCKET;
   delete result.CODEFLOWER_APP_LINKS;
   delete result.CODEFLOWER_EGRESS_SOCKET;
+  for (const name of KEY_PROXY_VARIABLES) delete result[name];
   delete result.CODEFLOWER_APP_PID;
   delete result.CODEFLOWER_INSTANCE_ID;
   delete result.CODEFLOWER_SLURM_JOB_ID;

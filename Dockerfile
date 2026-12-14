@@ -90,6 +90,8 @@ ARG MINIFORGE_SHA256_AARCH64=1f4e2f1898c054dd35133f778b92794116c28af330e5d5936d5
 LABEL codeflower.claude-agent-sdk=$CLAUDE_AGENT_SDK_VERSION
 # The image runs batch jobs (job.sh) and has codeflower-job, which the app checks before it offers jobs.
 LABEL codeflower.jobs=1
+# The bridge takes CODEFLOWER_KEY_PROXY: the app keeps the agents' API keys and adds them to their requests.
+LABEL codeflower.key-proxy=1
 
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \

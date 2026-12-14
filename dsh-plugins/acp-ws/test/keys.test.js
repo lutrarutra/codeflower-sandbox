@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import { CREDENTIAL_VARIABLES, PROVIDED_KEYS_VARIABLE, createAgents } from '../src/agents.js';
+import { useKeyProxy } from '../src/egress.js';
 
 async function setup(t) {
   const directory = await mkdtemp(join(tmpdir(), 'codeflower-keys-'));
@@ -212,4 +213,39 @@ test("Claude Code's settings keep an invalid env value unchanged", async (t) => 
     await assert.rejects(agents.claude.provideKey('test-key'), /Expected env to be a JSON object/);
     assert.equal(await readFile(file, 'utf8'), content);
   }
+});
+
+test("with the key proxy, Claude Code calls the API at the proxy's address, from its environment only", async (t) => {
+  const { agents, environment } = await setup(t);
+  assert.equal(await agents.claude.provideKey('sk-ant-api03-cfproxy-0123'), undefined);
+  agents.claude.useKeyProxy('http://127.0.0.1:40000/claude');
+  assert.equal(agents.claude.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:40000/claude');
+  const settings = JSON.parse(await readFile(join(environment.CLAUDE_CONFIG_DIR, 'settings.json'), 'utf8'));
+  assert.deepEqual(settings, { env: { ANTHROPIC_API_KEY: 'sk-ant-api03-cfproxy-0123' } });
+});
+
+test("with the key proxy, Codex's sessions, app-server and terminal UI call the API at the proxy's address", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'codeflower-keys-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const agents = createAgents({ nodePath: 'node', modules: '/m', environment: { CODEX_HOME: directory } });
+  agents.codex.useKeyProxy('http://127.0.0.1:40000/codex');
+  const config = JSON.parse(agents.codex.env.CODEX_CONFIG);
+  assert.equal(config.openai_base_url, 'http://127.0.0.1:40000/codex/v1');
+  assert.equal(config['features.multi_agent_v2'], true);
+  const setting = ['-c', 'openai_base_url="http://127.0.0.1:40000/codex/v1"'];
+  const includes = (command) => command.join('\n').includes(setting.join('\n'));
+  assert.ok(includes((await agents.codex.companion()).command));
+  assert.ok(includes(await agents.codex.soloCommand({})));
+});
+
+test('an agent whose own sign-in was kept calls its provider as before, without the key proxy', async (t) => {
+  const { agents, environment } = await setup(t);
+  await writeFile(join(environment.CLAUDE_CONFIG_DIR, '.credentials.json'), '{}');
+  const stored = new Set();
+  for (const name of ['claude', 'codex']) {
+    if (!(await agents[name].provideKey(`sk-cfproxy-${name}`))) stored.add(name);
+  }
+  useKeyProxy(agents, ['claude', 'codex'], stored, 40000);
+  assert.equal(agents.claude.env.ANTHROPIC_BASE_URL, undefined);
+  assert.equal(JSON.parse(agents.codex.env.CODEX_CONFIG).openai_base_url, 'http://127.0.0.1:40000/codex/v1');
 });
