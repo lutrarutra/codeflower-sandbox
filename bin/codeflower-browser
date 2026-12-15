@@ -68,7 +68,7 @@ function ask(action, extra = {}) {
           action,
           agent: process.env.CODEFLOWER_AGENT_NAME,
           // What the agents export to their commands: the chat's session id.
-          sessionId: process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || undefined,
+          sessionId: process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || process.env.ANTIGRAVITY_CONVERSATION_ID || undefined,
           ...extra
         })}\n`
       );

@@ -8,15 +8,16 @@
 // script itself (its path comes as the first argument), to change the agent's
 // package where it has no setting for it. An agent that needs nothing but ACP
 // needs no index.js. Adding an
-// agent is adding a folder, its package to the image's package.json, and the
-// descriptor to the app (`make agents` there).
+// agent is adding a folder, its package to the image's package.json (or, for
+// a program the image may not contain, an absolute `launch` the app binds it
+// to), and the descriptor to the app (`make agents` there).
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { InvalidRequest } from './agents/support.js';
+import { InvalidRequest, TELEMETRY_VARIABLE } from './agents/support.js';
 import { createSubagentAdapter } from './subagents/adapters.js';
 
-export { InvalidRequest };
+export { InvalidRequest, TELEMETRY_VARIABLE };
 
 // Where the app passes the API keys from its config: JSON, by agent.
 export const PROVIDED_KEYS_VARIABLE = 'CODEFLOWER_API_KEYS';
@@ -25,9 +26,9 @@ export const ENDPOINTS_VARIABLE = 'CODEFLOWER_AGENT_ENDPOINTS';
 
 const AGENTS_DIRECTORY = join(dirname(fileURLToPath(import.meta.url)), 'agents');
 
-/** Every agent's descriptor and hooks in a folder of agents, in folder order. */
+/** Every agent's descriptor and hooks in a folder of agents, by their `order` (as the app lists them). */
 export async function loadRegistry(directory = AGENTS_DIRECTORY) {
-  return Promise.all(
+  const agents = await Promise.all(
     readdirSync(directory, { withFileTypes: true })
       .filter((entry) => entry.isDirectory() && existsSync(join(directory, entry.name, 'agent.json')))
       .map(async (entry) => {
@@ -41,6 +42,7 @@ export async function loadRegistry(directory = AGENTS_DIRECTORY) {
         return { descriptor, hooks, icon: readIcon(folder, descriptor), wrapper };
       })
   );
+  return agents.sort((a, b) => (a.descriptor.order ?? Infinity) - (b.descriptor.order ?? Infinity));
 }
 
 // The agent's logo (agent.json's `icon`, an SVG next to it; see ICONS.md), as a
@@ -93,7 +95,9 @@ export async function terminalAuthCommand(agent, method) {
 export function createAgents({ nodePath, modules, launch = {}, environment = process.env, agents = registry }) {
   return Object.fromEntries(
     agents.map(({ descriptor, hooks, icon, wrapper }) => {
-      const script = launch[descriptor.id] ?? (modules ? join(modules, descriptor.launch) : descriptor.launch);
+      // A program bound in by the app has an absolute path; a package's script is in `modules`.
+      const script =
+        launch[descriptor.id] ?? (modules && !isAbsolute(descriptor.launch) ? join(modules, descriptor.launch) : descriptor.launch);
       const wrapped = wrapper !== undefined && launch[descriptor.id] === undefined;
       const home = descriptor.home ? environment[descriptor.home.variable] : undefined;
       const agent = {

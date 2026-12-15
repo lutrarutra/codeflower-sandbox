@@ -10,14 +10,19 @@ export const STORYTELLER_DIRECTORY = '/opt/codeflower/src/storyteller';
 /**
  * Where each agent's own release is, in the runtime's node_modules: a
  * package's version, or another field of it (Claude Code's in the SDK the
- * app binds in). A pattern (`*`) takes the first package that matches.
+ * app binds in). A pattern (`*`) takes the first package that matches. An
+ * agent the app downloads as a program (`download`) has a VERSION file
+ * beside it, in its folder under /opt/codeflower/agents.
  */
 const AGENT_PACKAGES = {
   claude: { name: '@anthropic-ai/claude-agent-sdk', field: 'claudeCodeVersion' },
   codex: { name: '@openai/codex' },
   dsh: { name: '@deepseek-ai/dsh' },
-  opencode: { name: 'opencode-linux-*' }
+  opencode: { name: 'opencode-linux-*' },
+  antigravity: { download: 'antigravity' }
 };
+
+export const DOWNLOADS_DIRECTORY = '/opt/codeflower/agents';
 
 const MAX_FILE = 1 << 20;
 
@@ -65,6 +70,7 @@ export async function readVersions({
   runtimeModules,
   pageDirectory,
   storytellerDirectory = STORYTELLER_DIRECTORY,
+  downloadsDirectory = DOWNLOADS_DIRECTORY,
   agents = Object.keys(AGENT_PACKAGES)
 } = {}) {
   const page = pageDirectory
@@ -76,12 +82,17 @@ export async function readVersions({
     .then(pyprojectVersion)
     .catch(() => undefined);
   const agentVersions = {};
-  if (runtimeModules) {
-    for (const agent of agents) {
-      const where = AGENT_PACKAGES[agent];
-      const version = where && (await packageField(runtimeModules, where.name, where.field));
-      if (version) agentVersions[agent] = version;
+  for (const agent of agents) {
+    const where = AGENT_PACKAGES[agent];
+    let version;
+    if (where?.download) {
+      version = await readSmall(join(downloadsDirectory, where.download, 'VERSION'))
+        .then((text) => text.trim())
+        .catch(() => undefined);
+    } else if (where && runtimeModules) {
+      version = await packageField(runtimeModules, where.name, where.field);
     }
+    if (version) agentVersions[agent] = version;
   }
   const versions = {
     app: environment.CODEFLOWER_APP_VERSION || undefined,

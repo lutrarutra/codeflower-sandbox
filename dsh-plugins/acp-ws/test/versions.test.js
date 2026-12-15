@@ -18,6 +18,9 @@ test('readVersions reports the app, image, page, storyteller and agents', async 
   await writeJson(join(modules, '@openai/codex/package.json'), { version: '0.164.0' });
   await writeJson(join(modules, 'opencode-linux-arm64/package.json'), { version: '1.19.5' });
   await writeJson(join(root, 'page/version.json'), { ui: '0.33.0' });
+  // Antigravity, which the app downloads, beside a VERSION file it writes.
+  await mkdir(join(root, 'agents/antigravity'), { recursive: true });
+  await writeFile(join(root, 'agents/antigravity/VERSION'), '1.5.30\n');
   await mkdir(join(root, 'storyteller'));
   await writeFile(join(root, 'storyteller/pyproject.toml'), '[build-system]\nversion = "9"\n\n[project]\nname = "storyteller"\nversion = "0.6.3"\n');
 
@@ -29,7 +32,8 @@ test('readVersions reports the app, image, page, storyteller and agents', async 
     },
     runtimeModules: modules,
     pageDirectory: join(root, 'page'),
-    storytellerDirectory: join(root, 'storyteller')
+    storytellerDirectory: join(root, 'storyteller'),
+    downloadsDirectory: join(root, 'agents')
   });
   assert.deepEqual(versions, {
     app: 'v0.40.0',
@@ -38,7 +42,7 @@ test('readVersions reports the app, image, page, storyteller and agents', async 
     page: '0.33.0',
     storyteller: '0.6.3',
     // Claude Code's own release, not the SDK's; dsh is not installed.
-    agents: { claude: '2.1.310', codex: '0.164.0', opencode: '1.19.5' }
+    agents: { claude: '2.1.310', codex: '0.164.0', opencode: '1.19.5', antigravity: '1.5.30' }
   });
 });
 
@@ -49,7 +53,8 @@ test('readVersions leaves out what nothing tells', async (t) => {
     environment: {},
     runtimeModules: join(root, 'missing'),
     pageDirectory: join(root, 'missing'),
-    storytellerDirectory: join(root, 'missing')
+    storytellerDirectory: join(root, 'missing'),
+    downloadsDirectory: join(root, 'missing')
   });
   assert.deepEqual(versions, {});
 });

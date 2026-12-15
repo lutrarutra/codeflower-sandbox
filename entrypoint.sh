@@ -52,7 +52,7 @@ fi
 # one skill when it has a SKILL.md, otherwise a folder of skills. Links from
 # earlier starts are replaced, so removed skills disappear.
 # Every agent's home comes from its descriptor (the bridge's src/agents/*/agent.json).
-skill_roots=$(/usr/local/bin/node /opt/codeflower/acp-ws/src/agents/homes.js "$state" | sed 's|$|/skills|')
+skill_roots=$(/usr/local/bin/node /opt/codeflower/acp-ws/src/agents/homes.js "$state" --skills)
 for root in $skill_roots; do
   mkdir -p "$root"
   for link in "$root"/*; do

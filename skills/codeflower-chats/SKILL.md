@@ -5,7 +5,7 @@ description: Work with the project's other chats through codeflower-chat - read 
 
 # Other chats: read, fork, start
 
-Every chat of this project, with every agent (Claude Code, Codex, OpenCode, DeepSeek Harness), is
+Every chat of this project, with every agent (Claude Code, Codex, OpenCode, DeepSeek Harness, Antigravity), is
 recorded in the sandbox. `codeflower-chat` reads them, and forks or starts chats. The user sees
 every chat in the chat list, and allows each chat you fork or start: a prompt appears in this chat,
 and the command waits for the answer.
@@ -40,7 +40,7 @@ A fork is a copy of a chat to go another way from, while the original stays as i
 ## Starting a chat
 
 - `codeflower-chat new --title "Review the QC" "Review qc.ipynb: …"` starts a chat with this chat's
-  agent. Add `--agent codex` (or `claude`, `opencode`, `dsh`) for another agent. Use `-` instead of
+  agent. Add `--agent codex` (or `claude`, `opencode`, `dsh`, `antigravity`) for another agent. Use `-` instead of
   the message to read a long one from stdin.
 - The new chat knows nothing of this one. Its first message must stand on its own: say what to do,
   where the files are, what is done already, and what to deliver. If the project keeps a Roots

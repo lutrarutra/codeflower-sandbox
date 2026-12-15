@@ -107,6 +107,10 @@ jobs:
             test -d /opt/codeflower/agents/claude
             test -z "$(ls -A /opt/codeflower/runtime/node_modules/@anthropic-ai/claude-agent-sdk)"
             ! ls -d /opt/codeflower/runtime/node_modules/@anthropic-ai/claude-agent-sdk-* 2>/dev/null
+            # Nor Antigravity: the app binds it into this empty folder, as `agy`.
+            test -d /opt/codeflower/agents/antigravity
+            test -z "$(ls -A /opt/codeflower/agents/antigravity)"
+            test -L /opt/codeflower/bin/agy
             codex --version
             dsh --version
             opencode --version

@@ -13,9 +13,8 @@ function setup(t, env = {}) {
   t.after(() => rmSync(workspace, { recursive: true, force: true }));
   mkdirSync(join(workspace, 'figures'));
   writeFileSync(join(workspace, 'figures', 'umap.png'), '');
-  const base = { ...process.env, CODEFLOWER_WORKSPACE: workspace, CODEFLOWER_AGENT_NAME: 'claude', CLAUDE_CODE_SESSION_ID: 'chat-1', ...env };
-  delete base.CODEX_THREAD_ID;
-  delete base.CODEFLOWER_ROOTS_DIR;
+  const { CODEX_THREAD_ID: _codex, ANTIGRAVITY_CONVERSATION_ID: _antigravity, CODEFLOWER_ROOTS_DIR: _roots, ...inherited } = process.env;
+  const base = { ...inherited, CODEFLOWER_WORKSPACE: workspace, CODEFLOWER_AGENT_NAME: 'claude', CLAUDE_CODE_SESSION_ID: 'chat-1', ...env };
   const run = (...args) => {
     const input = typeof args.at(-1) === 'object' ? args.pop().input : undefined;
     return spawnSync(process.execPath, [roots, ...args], { cwd: workspace, env: base, encoding: 'utf8', input });
@@ -157,4 +156,10 @@ test('lists what is left to do like a todo list, numbered for check', (t) => {
   run('todo', 'check', '1', '2');
   run('update', '1', '--status', 'done');
   assert.match(run('todos').stdout, /#2 \[blocked\] Annotate\n  needs 2\. Sample sheet\n/);
+});
+
+test("records Antigravity's chat from the id it exports to its commands", (t) => {
+  const { run, idea } = setup(t, { CODEFLOWER_AGENT_NAME: 'antigravity', CLAUDE_CODE_SESSION_ID: '', ANTIGRAVITY_CONVERSATION_ID: 'ag-1' });
+  assert.equal(run('new', 'Gemini idea', '--todo', 'x').status, 0);
+  assert.deepEqual(idea(1).chats.map(({ agent, sessionId }) => ({ agent, sessionId })), [{ agent: 'antigravity', sessionId: 'ag-1' }]);
 });

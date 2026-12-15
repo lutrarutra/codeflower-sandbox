@@ -27,7 +27,8 @@ steps below and let them do it.
        headers: { Authorization: "Bearer <token>" }
    ```
 
-   or a command that runs **inside the sandbox** (stdio):
+   or a command that runs **inside the sandbox** (stdio; Antigravity takes only
+   servers at a URL, over http):
 
    ```yaml
    mcp_servers:

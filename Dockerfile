@@ -7,6 +7,15 @@
 ARG CLAUDE_AGENT_SDK_VERSION=0.3.337
 # codeflower-audit, for paper audits (the audit stage below).
 ARG CODEFLOWER_AUDIT_VERSION=v0.4.1
+# Antigravity CLI is not in the image either: Google's terms do not allow
+# passing it on. The app downloads this release for each machine, checks it
+# against the hash and binds it in (see the labels below). `make antigravity-pin`
+# sets these from Google's release manifests.
+ARG ANTIGRAVITY_VERSION=1.5.30
+ARG ANTIGRAVITY_URL_AMD64=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-x64/cli_linux_x64.tar.gz
+ARG ANTIGRAVITY_SHA512_AMD64=de52a594377781005cf96e28736e15f9e198abec6c473a366ada3c96072798d37a6327c8af4e6297e9bada5f3a1419c686588d85d09ac59a38335525d99dc868
+ARG ANTIGRAVITY_URL_ARM64=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-arm/cli_linux_arm64.tar.gz
+ARG ANTIGRAVITY_SHA512_ARM64=9d8cd240217558b6bfd78d1128f61972266e2da8461f1c0a099e211042847863c50bc9873232f3927b123901585faa8513375b614cd4318817452b41562f0e83
 
 FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS dsh-runtime
 ARG CLAUDE_AGENT_SDK_VERSION
@@ -81,6 +90,11 @@ COPY --from=page-build /ui/dist-web /
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 ARG CLAUDE_AGENT_SDK_VERSION
+ARG ANTIGRAVITY_VERSION
+ARG ANTIGRAVITY_URL_AMD64
+ARG ANTIGRAVITY_SHA512_AMD64
+ARG ANTIGRAVITY_URL_ARM64
+ARG ANTIGRAVITY_SHA512_ARM64
 # Miniforge: conda and mamba on conda-forge, with Python 3.14 in the base environment.
 ARG MINIFORGE_VERSION=26.9.4-1
 ARG MINIFORGE_SHA256_X86_64=571b410272cc434f28bc6c5c49ca8ffd4a4d1bcba9f57f1b6baccdb46446cfcc
@@ -88,6 +102,11 @@ ARG MINIFORGE_SHA256_AARCH64=1f4e2f1898c054dd35133f778b92794116c28af330e5d5936d5
 
 # The Claude Agent SDK version the app downloads and binds in for Claude Code.
 LABEL codeflower.claude-agent-sdk=$CLAUDE_AGENT_SDK_VERSION
+# The Antigravity CLI release the app downloads and binds in: its version, and
+# per platform the archive's URL and sha512 ("URL sha512:HEX").
+LABEL codeflower.antigravity-cli=$ANTIGRAVITY_VERSION \
+      codeflower.antigravity-cli.linux-amd64="$ANTIGRAVITY_URL_AMD64 sha512:$ANTIGRAVITY_SHA512_AMD64" \
+      codeflower.antigravity-cli.linux-arm64="$ANTIGRAVITY_URL_ARM64 sha512:$ANTIGRAVITY_SHA512_ARM64"
 # The image runs batch jobs (job.sh) and has codeflower-job, which the app checks before it offers jobs.
 LABEL codeflower.jobs=1
 # The bridge takes CODEFLOWER_KEY_PROXY: the app keeps the agents' API keys and adds them to their requests.
@@ -99,6 +118,7 @@ ENV LANG=C.UTF-8 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     RENV_CONFIG_PAK_ENABLED=TRUE \
+    AGY_CLI_DISABLE_AUTO_UPDATE=true \
     PATH="/opt/codeflower/bin:/opt/conda/bin:/opt/codeflower/runtime/node_modules/.bin:$PATH"
 
 WORKDIR /opt/codeflower
@@ -286,10 +306,12 @@ COPY dsh-plugins/usage /opt/codeflower/dsh-usage
 # which such installs cannot create: they need underlay (Apptainer's default).
 # /data/icons is the user's icon gallery (codeflower-sketch); /repro/* are reproduce.sh's folders. Claude Code goes to
 # /opt/codeflower/agents/claude and its SDK into the empty folder in node_modules;
-# `claude` on the PATH is its CLI.
+# `claude` on the PATH is its CLI. Antigravity goes to /opt/codeflower/agents/antigravity,
+# as `agy` on the PATH (its self-updater is off: the copy is read-only and the app updates it).
 RUN mkdir -p /codeflower-state /codeflower-net /data/input /data/output /data/code /data/skills /data/icons \
         /repro/pipeline /repro/data /repro/work /repro/out \
-        /opt/codeflower/agents/claude \
-    && ln -s /opt/codeflower/agents/claude/claude /opt/codeflower/bin/claude
+        /opt/codeflower/agents/claude /opt/codeflower/agents/antigravity \
+    && ln -s /opt/codeflower/agents/claude/claude /opt/codeflower/bin/claude \
+    && ln -s /opt/codeflower/agents/antigravity/antigravity /opt/codeflower/bin/agy
 
 ENTRYPOINT ["/opt/codeflower/entrypoint.sh"]

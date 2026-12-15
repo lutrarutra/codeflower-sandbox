@@ -133,7 +133,7 @@ async function startTestBridge(t, { agentName = 'claude', agent, plugins, ...ove
   await mkdir(environment.CLAUDE_CONFIG_DIR, { recursive: true });
   const agents = createAgents({
     nodePath: process.execPath,
-    launch: { dsh: fakeAgent, claude: fakeAgent, codex: fakeAgent },
+    launch: { dsh: fakeAgent, claude: fakeAgent, codex: fakeAgent, antigravity: fakeAgent },
     environment
   });
   const bridge = await startBridge({
@@ -782,6 +782,16 @@ test('runs only the terminal sign-ins the agent announced', async (t) => {
   assert.equal((await call(socket, '_codeflower/status')).result.signedIn, true);
   assert.match((await call(socket, '_codeflower/credentials/set', { deepseekApiKey: 'x' })).error.message, /signs in through the agent/);
   await closeSocket(socket);
+});
+
+test("offers windows only the sign-in methods the agent's index.js keeps", async (t) => {
+  // Antigravity keeps its terminal sign-in; the fake agent's key method goes.
+  const { bridge } = await startTestBridge(t, { agentName: 'antigravity' });
+  const socket = await openSocket(bridge.address);
+  t.after(() => closeSocket(socket));
+  const initialized = await initialize(socket, { _meta: { 'terminal-auth': true }, auth: { terminal: true } });
+  assert.deepEqual(initialized.authMethods.map((method) => method.id), ['claude-ai-login']);
+  assert.match((await call(socket, '_codeflower/terminal/start', { methodId: 'api-key' })).error.message, /no sign-in method/);
 });
 
 test('relays device-code sign-in requests to the client', async (t) => {

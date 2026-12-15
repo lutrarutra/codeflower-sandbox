@@ -1,4 +1,4 @@
-.PHONY: sandbox-build sandbox-build-linux bridge-install bridge-test
+.PHONY: sandbox-build sandbox-build-linux bridge-install bridge-test antigravity-pin
 
 # STORYTELLER_SRC=../storyteller builds with a local storyteller checkout instead of
 # the tag pinned in the Dockerfile (the workspace passes its submodule).
@@ -26,3 +26,9 @@ bridge-install:
 
 bridge-test:
 	npm --prefix dsh-plugins/acp-ws test
+
+# Pins the Antigravity CLI release Google's manifests name now (the newest):
+# its version, and each Linux archive's URL and sha512, in the Dockerfile's ARGs.
+ANTIGRAVITY_MANIFESTS ?= https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests
+antigravity-pin:
+	node scripts/antigravity-pin.mjs $(ANTIGRAVITY_MANIFESTS) Dockerfile

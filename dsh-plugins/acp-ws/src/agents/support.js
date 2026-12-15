@@ -104,3 +104,17 @@ export async function newestFile(folder, pattern, { since = 0, deep = false } = 
   }
   return newest;
 }
+
+// The agents whose telemetry the user allowed (agents.<id>.telemetry in the
+// app's config, for those whose descriptor says `telemetry`): a JSON list of
+// ids. Their telemetry is off unless they are listed.
+export const TELEMETRY_VARIABLE = 'CODEFLOWER_AGENT_TELEMETRY';
+
+export function telemetryAllowed(environment, id) {
+  try {
+    const allowed = JSON.parse(environment?.[TELEMETRY_VARIABLE] || '[]');
+    return Array.isArray(allowed) && allowed.includes(id);
+  } catch {
+    return false;
+  }
+}

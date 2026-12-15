@@ -11,7 +11,9 @@ test('every agent has a logo that windows can show safely', () => {
     const svg = Buffer.from(icon.slice(icon.indexOf(',') + 1), 'base64').toString('utf8');
     assert.match(svg, /^<svg [^>]*viewBox="0 0 24 24"/, `${name}'s icon is a 24×24 SVG`);
     assert.doesNotMatch(svg, /<script|<foreignObject|\son[a-z]+=|href=|url\((?!#)/i, `${name}'s icon is plain`);
-    assert.doesNotMatch(svg, /\s(width|height|style)=/, `${name}'s icon takes its size from the window`);
+    // On the root only: masks and filters inside size their own regions.
+    assert.doesNotMatch(svg.match(/^<svg [^>]*>/)[0], /\s(width|height|style)=/, `${name}'s icon takes its size from the window`);
+    assert.doesNotMatch(svg, /\sstyle=/, `${name}'s icon has no styles`);
     // A mono icon draws in currentColor, which windows replace with a mask.
     assert.equal(iconMono === true, /currentColor/.test(svg), `${name}'s mono flag matches its colors`);
   }

@@ -15,7 +15,7 @@ import { createCommands, standardCommandEvents, startCommandOutputServer } from 
 import { hookSettings, tailTranscript, transcriptPath } from './agents/claude/mirror.js';
 import { createSessionInfo } from './session-info.js';
 import { categoryOf, createLastChoices, newChatSettings, nextChange, settingsOf } from './chat-settings.js';
-import { CREDENTIAL_VARIABLES, InvalidRequest, terminalAuthCommand } from './agents.js';
+import { CREDENTIAL_VARIABLES, InvalidRequest, TELEMETRY_VARIABLE, terminalAuthCommand } from './agents.js';
 import { KEY_PROXY_VARIABLES } from './egress.js';
 import { readCodexLimits } from './codex-limits.js';
 import { auditTranscript } from './audit.js';
@@ -282,6 +282,7 @@ export function agentEnvironment(environment, harnessEnvironment = {}) {
   delete result.CODEFLOWER_INITIAL_PROMPT_FILE;
   delete result.CODEFLOWER_MCP_SERVERS;
   delete result.CODEFLOWER_AGENT_ENDPOINTS;
+  delete result[TELEMETRY_VARIABLE];
   delete result.CODEFLOWER_PLUGINS;
   delete result.CODEFLOWER_PLUGINS_FETCH;
   // With the bridge, jobs go through it (and the user's approval); a task's
@@ -2837,6 +2838,11 @@ export async function startBridge(options) {
       }
       const result = message.result;
       if (method === 'initialize') {
+        // An agent's index.js may leave out sign-in methods that cannot work in
+        // the sandbox (authMethods), for the windows too: they get this result.
+        if (!message.error && Array.isArray(result?.authMethods) && typeof agent.authMethods === 'function') {
+          result.authMethods = agent.authMethods(result.authMethods);
+        }
         // Remember the sign-in methods the agent offers, so terminal sign-ins
         // can only run commands the agent itself announced.
         if (!message.error) host.authMethods = Array.isArray(result?.authMethods) ? result.authMethods : [];

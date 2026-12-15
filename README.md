@@ -20,10 +20,11 @@
   <a href="https://docs.codeflower.app">docs.codeflower.app</a>
 </p>
 
-The container image a code flower worker runs: Claude Code, Codex, DeepSeek Harness and OpenCode, the tools
-they use to work on your data, and the bridge that connects VS Code and the browser to them over one
-authenticated WebSocket. Claude Code itself is not in the image, as its license does not allow passing it
-on: the code flower app downloads it for your machine and mounts it into Claude Code workers.
+The container image a code flower worker runs: Claude Code, Codex, DeepSeek Harness, OpenCode and
+Antigravity, the tools they use to work on your data, and the bridge that connects VS Code and the browser
+to them over one authenticated WebSocket. Claude Code and Antigravity themselves are not in the image, as
+their terms do not allow passing them on: the code flower app downloads them for your machine and mounts
+them into workers.
 
 ## Install
 
@@ -62,8 +63,11 @@ Releases are published for linux/amd64 and linux/arm64, tagged `X.Y.Z`, `X.Y`, `
 - `dsh-plugins/acp-ws/`: the bridge: ACP over WebSocket, session recording, sign-in relay
 - `dsh-plugins/acp-ws/src/agents/<id>/`: one folder per agent: `agent.json` (name, launch script,
   home, credential variables, provider hosts) and an optional `index.js` (login checks, where a key
-  goes). To add an agent, add its folder and its adapter to `package.json`, then run `make agents` in
-  the app, which embeds the descriptors.
+  goes). To add an agent, add its folder and its adapter to `package.json` (or, for a program the
+  image may not contain, an absolute `launch` the app binds it to), then run `make agents` in the app,
+  which embeds the descriptors.
+- `scripts/antigravity-pin.mjs` (`make antigravity-pin`): pins the Antigravity CLI release the app
+  downloads, from Google's release manifests, in the Dockerfile's labels
 
 ## Development
 
