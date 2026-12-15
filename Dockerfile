@@ -11,11 +11,11 @@ ARG CODEFLOWER_AUDIT_VERSION=v0.5.0
 # passing it on. The app downloads this release for each machine, checks it
 # against the hash and binds it in (see the labels below). `make antigravity-pin`
 # sets these from Google's release manifests.
-ARG ANTIGRAVITY_VERSION=1.5.30
-ARG ANTIGRAVITY_URL_AMD64=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-x64/cli_linux_x64.tar.gz
-ARG ANTIGRAVITY_SHA512_AMD64=de52a594377781005cf96e28736e15f9e198abec6c473a366ada3c96072798d37a6327c8af4e6297e9bada5f3a1419c686588d85d09ac59a38335525d99dc868
-ARG ANTIGRAVITY_URL_ARM64=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-arm/cli_linux_arm64.tar.gz
-ARG ANTIGRAVITY_SHA512_ARM64=9d8cd240217558b6bfd78d1128f61972266e2da8461f1c0a099e211042847863c50bc9873232f3927b123901585faa8513375b614cd4318817452b41562f0e83
+ARG ANTIGRAVITY_VERSION=1.5.31
+ARG ANTIGRAVITY_URL_AMD64=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-6688508300099584/linux-x64/cli_linux_x64.tar.gz
+ARG ANTIGRAVITY_SHA512_AMD64=b9ac5518d117a83a2e785a9d8e82f923a3b90fc2babf412fce90d374d82627a1b40e3b54896420e70b2cb2ecbdd92ba83f14b1400ca543d377da1ade3437bb9b
+ARG ANTIGRAVITY_URL_ARM64=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-6688508300099584/linux-arm/cli_linux_arm64.tar.gz
+ARG ANTIGRAVITY_SHA512_ARM64=1d9356f01104f43ad851009ad0afd28edf909fe8e3d217469714841a44e38f788617468fa46990b95a53d3e56b7fe3602b76dc8781364215ddd6d498cd1527b9
 
 FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS dsh-runtime
 ARG CLAUDE_AGENT_SDK_VERSION
