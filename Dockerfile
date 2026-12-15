@@ -6,7 +6,7 @@
 # Claude ACP adapter pins in package-lock.json; the build checks that.
 ARG CLAUDE_AGENT_SDK_VERSION=0.3.337
 # codeflower-audit, for paper audits (the audit stage below).
-ARG CODEFLOWER_AUDIT_VERSION=v0.4.1
+ARG CODEFLOWER_AUDIT_VERSION=v0.5.0
 # Antigravity CLI is not in the image either: Google's terms do not allow
 # passing it on. The app downloads this release for each machine, checks it
 # against the hash and binds it in (see the labels below). `make antigravity-pin`
