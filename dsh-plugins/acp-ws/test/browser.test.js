@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -138,6 +139,33 @@ test('the mux keeps the bridge\'s and the client\'s ids and sessions apart', asy
   assert.equal(mux.attached, false);
 });
 
+test('the mux lets the client go, with what it turned on in the pages', () => {
+  const toChromium = [];
+  const mux = createMux((message) => toChromium.push(message) > 0);
+  assert.equal(mux.disconnect('why'), false, 'no client, nothing to let go');
+  const closed = [];
+  const fromChromium = [];
+  const link = mux.attach({ send: (message) => fromChromium.push(message), close: (reason) => closed.push(reason) });
+  mux.receive({ method: 'Target.attachedToTarget', params: { sessionId: 'theirs', targetInfo: { targetId: 'p', type: 'page' } } });
+
+  const before = toChromium.length;
+  assert.equal(mux.disconnect('The user has the browser'), true);
+  assert.deepEqual(closed, ['The user has the browser']);
+  assert.equal(mux.attached, false);
+  const released = toChromium.slice(before);
+  assert.ok(released.some((message) => message.method === 'Target.detachFromTarget' && message.params.sessionId === 'theirs'));
+  assert.ok(released.some((message) => message.method === 'Target.setAutoAttach' && message.params.autoAttach === false));
+
+  // What the old client still sends goes nowhere, and neither do events.
+  const sent = toChromium.length;
+  link.receive({ id: 1, method: 'Runtime.enable', sessionId: 'theirs' });
+  mux.receive({ method: 'Runtime.consoleAPICalled', sessionId: 'theirs', params: {} });
+  assert.equal(toChromium.length, sent);
+  assert.equal(fromChromium.length, 1);
+  link.detach();
+  assert.equal(toChromium.length, sent, 'leaving after it was let go releases nothing twice');
+});
+
 test('a handoff makes the chat wait for the user', () => {
   const activity = createActivity();
   activity.handoff('browser:s1', 's1');
@@ -208,7 +236,9 @@ async function startBrowserBridge(t, { browserBinary = fakeChromium } = {}) {
     await bridge.close();
     await rm(directory, { recursive: true, force: true });
   });
-  // The agent's commands: codeflower-browser with what the agent exports.
+  // The agent's commands: codeflower-browser with what the agent exports
+  // (and `commandEnvironment`, which a test may add to).
+  const commandEnvironment = {};
   const browser = (sessionId, ...args) =>
     new Promise((resolve) => {
       execFile(
@@ -222,14 +252,15 @@ async function startBrowserBridge(t, { browserBinary = fakeChromium } = {}) {
             CODEFLOWER_AGENT_NAME: 'claude',
             ...(sessionId ? { CLAUDE_CODE_SESSION_ID: sessionId } : {}),
             // No playwright-cli in tests: a stand-in that prints its arguments.
-            CODEFLOWER_PLAYWRIGHT_CLI: join(directory, 'playwright-cli')
+            CODEFLOWER_PLAYWRIGHT_CLI: join(directory, 'playwright-cli'),
+            ...commandEnvironment
           }
         },
         (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr })
       );
     });
   await writeFile(join(directory, 'playwright-cli'), '#!/bin/sh\necho "playwright-cli $PLAYWRIGHT_CLI_SESSION $*"\n', { mode: 0o755 });
-  return { bridge, directory, browser };
+  return { bridge, directory, browser, commandEnvironment };
 }
 
 test('gives the agent its chat\'s browser, which windows watch and the user takes over', async (t) => {
@@ -274,10 +305,23 @@ test('gives the agent its chat\'s browser, which windows watch and the user take
   const second = await receive(window, (message) => message.method === '_codeflower/browser/frame');
   assert.ok(second.params.frameId > first.params.frameId);
 
+  // The agent's client is connected until the user takes the browser; then it
+  // is let go, and cannot come back until they hand it back.
+  const agentsWay = await askBridge(join(directory, 'browser.sock'), { action: 'open', agent: 'claude', sessionId });
+  const agentClient = track(new WebSocket(agentsWay.cdp));
+  await once(agentClient, 'open');
+  const clientClosed = once(agentClient, 'close');
+
   // Input only from the window that controls the browser.
   assert.match((await call(window, '_codeflower/browser/input', { key, events: [{ type: 'text', text: 'x' }] })).error.message, /Take control/);
   const taken = (await call(window, '_codeflower/browser/control', { key, take: true })).result.browser;
   assert.equal(taken.yours, true);
+  const [closeCode, closeReason] = await clientClosed;
+  assert.deepEqual([closeCode, closeReason.toString()], [1000, 'The user has the browser']);
+  assert.equal(taken.attached, false);
+  const comeback = new WebSocket(agentsWay.cdp);
+  const [, held] = await once(comeback, 'unexpected-response');
+  assert.equal(held.statusCode, 409);
   // While the user has it, the agent waits.
   assert.match((await browser(sessionId, 'click', 'e3')).stderr, /The user controls/);
   await call(window, '_codeflower/browser/input', { key, events: [{ type: 'text', text: 'hunter' }, { type: 'key', action: 'down', key: '2', code: 'Digit2', keyCode: 50, text: '2' }] });
@@ -345,6 +389,57 @@ test('a handoff waits for the user, and the chat hears when they hand the browse
 
   assert.match((await browser(sessionId, 'close')).stdout, /Closed this chat's browser/);
   await receive(window, (message) => message.method === '_codeflower/browser/changed' && !message.params.browser.running);
+});
+
+test('a handoff on an isolated network says when captchas cannot load', async (t) => {
+  const { bridge, browser, commandEnvironment } = await startBrowserBridge(t);
+  const chat = await open(bridge.address, 'claude');
+  const window = await open(bridge.address);
+  t.after(() => {
+    chat.close();
+    window.close();
+  });
+  await call(chat, 'initialize', { protocolVersion: 1, clientCapabilities: {} });
+  const sessionId = (await call(chat, 'session/new', { cwd: '/workspace', mcpServers: [] })).result.sessionId;
+
+  // The app's proxy, as the sandbox sees it: it allows only reCAPTCHA's hosts.
+  const allowed = new Set(['www.google.com', 'www.gstatic.com', 'www.recaptcha.net']);
+  const asked = [];
+  const proxy = createNetServer((socket) => {
+    socket.once('data', (chunk) => {
+      const [method, target] = chunk.toString().split(' ');
+      asked.push(`${method} ${target}`);
+      const reply = (status, text, body) =>
+        socket.end(`HTTP/1.1 ${status} ${text}\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+      if (method === 'GET') {
+        return reply(200, 'OK', JSON.stringify({
+          providers: [],
+          allowed: [...allowed],
+          file: '/home/me/hosts.txt',
+          presets: [{ name: 'captcha', description: 'captchas', hosts: ['challenges.cloudflare.com', 'www.google.com', 'www.gstatic.com', 'www.recaptcha.net', 'hcaptcha.com', '*.hcaptcha.com'] }]
+        }));
+      }
+      if (allowed.has(target.split(':')[0])) return socket.write('HTTP/1.1 200 Connection established\r\n\r\n');
+      reply(403, 'Forbidden', `codeflower: ${target} is not in the allowlist\n`);
+    });
+    socket.on('error', () => {});
+  });
+  await new Promise((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => proxy.close());
+  Object.assign(commandEnvironment, { CODEFLOWER_NETWORK: 'isolated', HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}` });
+
+  const handed = await browser(sessionId, 'handoff', 'Solve the captcha on the login page');
+  assert.equal(handed.code, 0, handed.stderr);
+  assert.match(handed.stdout, /Captchas will not load on this isolated network \(challenges\.cloudflare\.com, hcaptcha\.com not allowed\): add the line @captcha to \/home\/me\/hosts\.txt first/);
+  assert.ok(!asked.some((line) => line.includes('*.')), 'wildcards are not tried');
+  const changed = await receive(window, (message) => message.method === '_codeflower/browser/changed' && message.params.browser.handoff);
+  assert.match(changed.params.browser.handoff.reason, /^Solve the captcha on the login page\n\nCaptchas will not load .* @captcha/s);
+
+  // With every host allowed, the handoff says nothing about it.
+  for (const host of ['challenges.cloudflare.com', 'hcaptcha.com']) allowed.add(host);
+  await call(window, '_codeflower/browser/handBack', { key: sessionKey('claude', sessionId) });
+  const again = await browser(sessionId, 'handoff', 'Log in');
+  assert.doesNotMatch(again.stdout, /Captchas/);
 });
 
 test('says so when the sandbox has no browser', async (t) => {

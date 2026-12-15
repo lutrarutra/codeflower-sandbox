@@ -61,6 +61,7 @@ lists the presets with their hosts; prefer a preset to single hosts when one fit
 | GitHub downloads (`git clone`, release files, raw files) | `@github` |
 | NCBI (E-utilities, Datasets, GEO, SRA) | `@ncbi` |
 | Ensembl, UniProt, EMBL-EBI (ENA, Expression Atlas) | `@ensembl`, `@uniprot`, `@ebi` |
+| Captchas in your browser (`codeflower-browser handoff`) | `@captcha` |
 
 For anything else, ask for single hosts. Lines may use `*.example.org` for
 every subdomain and `example.org:8443` for another port.

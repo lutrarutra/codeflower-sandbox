@@ -307,6 +307,11 @@ export function createChatBrowser({ key, binary, profile, environment, log = () 
       return mux.attach(client);
     },
 
+    /** The agent's playwright-cli goes (it attaches again on its next command). */
+    detachClient(reason) {
+      return Boolean(mux?.disconnect(reason));
+    },
+
     describe() {
       const shown = tabs.get(selected);
       return {

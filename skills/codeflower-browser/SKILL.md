@@ -76,6 +76,10 @@ takes over in the browser tab, does it, and hands the browser back. You then get
 a message, maybe with a note from them; take a snapshot to see where the page
 is, and go on. Until then every command but `status` is refused.
 
+On an isolated network, `handoff` says when captchas cannot load there (their
+hosts are not allowed): tell the user in your last message that they need to
+add `@captcha` to the allowlist file it names, or they will see nothing to solve.
+
 The user can also take the browser over without being asked; your commands are
 refused while they have it, and you get a message when they hand it back.
 

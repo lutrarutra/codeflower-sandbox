@@ -13,6 +13,8 @@ const IDLE_MS = 15 * 60_000;
 const IDLE_CHECK_MS = 60_000;
 const SAFE_KEY = /^[A-Za-z0-9._-]{1,160}$/;
 const MAX_CDP_MESSAGE = 64 * 1024 * 1024;
+// Why the agent's playwright-cli is let go (a WebSocket close reason: at most 123 bytes).
+const HELD_REASON = 'The user has the browser';
 
 export class BrowserError extends Error {}
 
@@ -53,6 +55,16 @@ export function createBrowsers({
     if (!closing) onChange(key);
   };
 
+  // The user has the browser (took it, or the agent handed it over).
+  const isHeld = (entry) => Boolean(entry?.controller || entry?.handoff);
+
+  // While the user has the browser, the agent's playwright-cli is not
+  // connected at all: what it turned on in the pages (Runtime, among others)
+  // is what captchas and bot checks look for, and the user is a person.
+  const letClientGo = (key, entry) => {
+    if (entry.browser.detachClient(HELD_REASON)) log(`Browser of ${key}: the agent's client let go while the user has it`);
+  };
+
   // ---- the proxy for playwright-cli ----
 
   // ws://127.0.0.1:PORT/TOKEN/KEY: on loopback, and only with the token, as
@@ -62,6 +74,10 @@ export function createBrowsers({
       const key = keyOfPath(request.url);
       if (!key || !entries.get(key)?.browser.running) {
         response.writeHead(404).end();
+        return;
+      }
+      if (isHeld(entries.get(key))) {
+        response.writeHead(409).end(HELD_REASON);
         return;
       }
       // What a client that connects with an http:// address asks first.
@@ -76,12 +92,16 @@ export function createBrowsers({
         socket.end('HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n');
         return;
       }
+      if (isHeld(entry)) {
+        socket.end(`HTTP/1.1 409 Conflict\r\nconnection: close\r\ncontent-length: ${HELD_REASON.length}\r\n\r\n${HELD_REASON}`);
+        return;
+      }
       sockets.handleUpgrade(request, socket, head, (webSocket) => {
         let link;
         try {
           link = entry.browser.attachClient({
             send: (message) => webSocket.readyState === webSocket.OPEN && webSocket.send(JSON.stringify(message)),
-            close: () => webSocket.close(1000, 'Replaced')
+            close: (reason = 'Replaced') => webSocket.close(1000, reason)
           });
         } catch {
           webSocket.close(1011, 'The browser is not running');
@@ -141,7 +161,7 @@ export function createBrowsers({
   const entryFor = (key, chat) => {
     let entry = entries.get(key);
     if (!entry) {
-      const held = () => Boolean(entries.get(key)?.controller || entries.get(key)?.handoff);
+      const held = () => isHeld(entries.get(key));
       entry = {
         chat,
         controller: undefined,
@@ -246,8 +266,7 @@ export function createBrowsers({
 
     /** Whether the user controls the chat's browser (so the agent waits). */
     controlled(key) {
-      const entry = entries.get(key);
-      return Boolean(entry?.controller || entry?.handoff);
+      return isHeld(entries.get(key));
     },
 
     // ---- the agent asks the user to take over ----
@@ -255,6 +274,7 @@ export function createBrowsers({
     handoff(key, reason) {
       const entry = entryOf(key);
       entry.handoff = { reason: typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 500) : 'The agent needs you in the browser', at: new Date(now()).toISOString() };
+      letClientGo(key, entry);
       changed(key);
     },
 
@@ -273,8 +293,10 @@ export function createBrowsers({
 
     control(key, viewer, take) {
       const entry = entryOf(key);
-      if (take) entry.controller = viewer;
-      else if (entry.controller === viewer) entry.controller = undefined;
+      if (take) {
+        entry.controller = viewer;
+        letClientGo(key, entry);
+      } else if (entry.controller === viewer) entry.controller = undefined;
       changed(key);
     },
 

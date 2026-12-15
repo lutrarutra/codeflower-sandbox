@@ -140,6 +140,22 @@ export function createMux(send, { onClientTab = () => {}, held = () => false } =
       };
     },
 
+    /**
+     * The client goes (closed with `reason`), and with its sessions what it
+     * turned on in the pages, e.g. Runtime, which sites' scripts can tell.
+     * It attaches again when it comes back.
+     */
+    disconnect(reason) {
+      if (!client) return false;
+      const previous = client;
+      const sessions = clientSessions;
+      client = undefined;
+      clientSessions = new Map();
+      previous.close(reason);
+      this.released(sessions);
+      return true;
+    },
+
     // A client left: what it attached and asked for goes, so the browser does
     // not wait for it (Playwright pauses new targets for its debugger).
     released(sessions) {
