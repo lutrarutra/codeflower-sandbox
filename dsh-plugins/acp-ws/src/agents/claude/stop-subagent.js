@@ -7,7 +7,7 @@
 //
 // This reaches into the adapter's own state (`sessions`, a session's `query`
 // and `nativeSubagentRuntime.children`, task id -> child generation), as of
-// @agentclientprotocol/claude-agent-acp 0.110.1: check it again when
+// @agentclientprotocol/claude-agent-acp 0.117.1: check it again when
 // sandbox/package.json moves the adapter. Whatever is missing leaves the
 // adapter's own cancel.
 

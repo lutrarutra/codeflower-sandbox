@@ -31,8 +31,8 @@ function fakeAdapter({ turnRunning = true, openInputs = 0, backgroundTasks } = {
         }
       };
     }
-    async steer(params) {
-      calls.push(['steer', params]);
+    async steer(params, ...rest) {
+      calls.push(['steer', params, ...rest]);
       return { outcome: 'injected' };
     }
   }
@@ -64,6 +64,22 @@ test('nothing moves without a running turn or while a request waits for the user
     await new Agent().steer(steer);
     assert.deepEqual(calls, [['steer', steer]], JSON.stringify(options));
   }
+});
+
+test("the adapter's own interrupting steer (its /goal) passes through as it is", async () => {
+  const { Agent, calls } = fakeAdapter();
+  patchSteer(Agent, quiet);
+  const goal = { sessionId: 's1', prompt: [{ type: 'text', text: '/goal clear' }] };
+  await new Agent().steer(goal, { interrupt: true });
+  assert.deepEqual(calls, [['steer', goal, { interrupt: true }]]);
+});
+
+test('passes the adapter\'s steer options on', async () => {
+  const { Agent, calls } = fakeAdapter();
+  patchSteer(Agent, quiet);
+  await new Agent().steer(steer, { interrupt: false });
+  assert.equal(calls[0], 'background');
+  assert.deepEqual(calls[1][2], { interrupt: false });
 });
 
 test('steers as before when background tasks are off or the session is unknown', async () => {

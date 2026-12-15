@@ -4,7 +4,7 @@
 # The app downloads this version of the Claude Agent SDK and its CLI for each
 # machine and binds them in (see the label below). It must be the version the
 # Claude ACP adapter pins in package-lock.json; the build checks that.
-ARG CLAUDE_AGENT_SDK_VERSION=0.3.337
+ARG CLAUDE_AGENT_SDK_VERSION=0.3.341
 # codeflower-audit, for paper audits (the audit stage below).
 ARG CODEFLOWER_AUDIT_VERSION=v0.5.0
 # Antigravity CLI is not in the image either: Google's terms do not allow
