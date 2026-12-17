@@ -8,9 +8,12 @@ STORYTELLER_SRC ?=
 PAGE_SRC ?=
 # AUDIT_SRC=../audit builds codeflower-audit and its skill from a local checkout.
 AUDIT_SRC ?=
+# DOCS_SRC=../site takes the user docs from a local codeflower-docs checkout.
+DOCS_SRC ?=
 BUILD_CONTEXTS := $(if $(STORYTELLER_SRC),--build-context storyteller=$(STORYTELLER_SRC)) \
 	$(if $(PAGE_SRC),--build-context page=$(PAGE_SRC)) \
-	$(if $(AUDIT_SRC),--build-context audit=$(AUDIT_SRC))
+	$(if $(AUDIT_SRC),--build-context audit=$(AUDIT_SRC)) \
+	$(if $(DOCS_SRC),--build-context docs=$(DOCS_SRC))
 
 sandbox-build:
 	docker build $(BUILD_CONTEXTS) -t codeflower-sandbox .

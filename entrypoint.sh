@@ -86,6 +86,7 @@ if [ "${CODEFLOWER_NETWORK:-}" = isolated ]; then
 fi
 link_skill /opt/codeflower/skills/codeflower-sketch
 link_skill /opt/codeflower/skills/codeflower-mcp
+link_skill /opt/codeflower/skills/codeflower-help
 # The browser skill, where the image pins a browser bundle (codeflower-browser installs it on first use).
 if [ -f /opt/codeflower/browser/bundle.json ] || [ -x "${CODEFLOWER_BROWSER_BIN:-/nonexistent}" ]; then
   link_skill /opt/codeflower/skills/codeflower-browser

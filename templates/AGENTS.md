@@ -133,6 +133,10 @@ MCP servers come only from the code flower config on the user's computer
 restarts. You cannot add one yourself. When the user wants to connect one, or
 its tools are missing, follow the codeflower-mcp skill.
 
+When the user asks about code flower itself (how to do something with it, a
+setting, an error), answer from its docs in `/opt/codeflower/docs`: follow the
+codeflower-help skill.
+
 ## Installing software
 
 <!-- part:install -->

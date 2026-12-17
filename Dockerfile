@@ -118,12 +118,20 @@ RUN npm ci --no-audit --no-fund && npm run build:web
 FROM scratch AS page
 COPY --from=page-build /ui/dist-web /
 
+# The user docs (docs.codeflower.app, codeflower-docs), which the agent searches to
+# answer questions about code flower itself (the codeflower-help skill). The site
+# has no tags: pinned by commit. A development build uses the workspace checkout
+# instead: --build-context docs=../site.
+FROM scratch AS docs
+ADD --keep-git-dir=false https://github.com/lutrarutra/codeflower-docs.git#121536bad0739e109d83bea4dfb5c51a48a8abef /
+
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 ARG DSH_VERSION
 ARG CLAUDE_AGENT_SDK_VERSION
 ARG CODEX_VERSION
 ARG OPENCODE_VERSION
 ARG COPILOT_VERSION
+ARG PI_VERSION
 ARG ANTIGRAVITY_VERSION
 ARG ANTIGRAVITY_URL_AMD64
 ARG ANTIGRAVITY_SHA512_AMD64
@@ -337,6 +345,11 @@ COPY --from=audit --chmod=755 /gather/codeflower-audit-gather /opt/codeflower/bi
 COPY templates /opt/codeflower/templates
 COPY skills /opt/codeflower/skills
 COPY --from=audit /skill /opt/codeflower/skills/codeflower-audit
+# The docs' pages as Markdown, without the release notes, and the data the reference
+# pages are drawn from (config.yaml's schema, agents, presets, the versions described).
+COPY --from=docs --exclude=releases /src/content/docs /opt/codeflower/docs
+COPY --from=docs /src/data /opt/codeflower/docs/data
+COPY --from=docs /public/schema/config.json /opt/codeflower/docs/data/config.schema.json
 COPY browser/bundle.json /opt/codeflower/browser/bundle.json
 # Licenses of what the image includes without them.
 COPY licenses /opt/codeflower/licenses
