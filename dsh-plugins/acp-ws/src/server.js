@@ -76,6 +76,8 @@ const SHELL_TIMEOUT_MS = 15 * 60 * 1000;
 const USAGE_NOTIFY_MS = 1000;
 // How often a separate app-server may read Codex's rate limits.
 const LIMITS_INTERVAL_MS = 60_000;
+// A window's changes to a chat's settings, which its next prompt waits for.
+const SETTING_METHODS = new Set(['session/set_config_option', 'session/set_mode', 'session/set_model', 'session/unstable_setSessionModel']);
 // Chats are asked to wrap up this long before the batch job ends.
 const WRAP_UP_LEAD_MS = 15 * 60_000;
 // How long a cancelled turn may take to end before the wrap-up gives up on it.
@@ -85,6 +87,8 @@ const SIGN_IN_POLL_MS = 2000;
 // setTimeout waits at most about 24 days; longer waits are made of several.
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const SESSION_STARTS = ['session/new', 'session/resume', 'session/load', 'session/fork'];
+// Those that open a chat the agent had before.
+const RELOADS = ['session/resume', 'session/load'];
 // The starts that make a chat of their own, whose id is in the result.
 const NEW_SESSIONS = ['session/new', 'session/fork'];
 // How often a worker looks whether to let go of a chat: another worker asked
@@ -291,7 +295,13 @@ export function agentEnvironment(environment, harnessEnvironment = {}) {
   for (const name of CREDENTIAL_VARIABLES) {
     delete result[name];
   }
-  return { ...result, ...harnessEnvironment };
+  // A harness variable set to undefined is one the agent must not get, from
+  // the sandbox either (Copilot's GH_TOKEN, which would replace its sign-in).
+  const merged = { ...result, ...harnessEnvironment };
+  for (const [name, value] of Object.entries(merged)) {
+    if (value === undefined) delete merged[name];
+  }
+  return merged;
 }
 
 export function endChild(child) {
@@ -560,6 +570,10 @@ export async function startBridge(options) {
     // The agents the worker runs, by name (agents.js createAgents); each
     // starts when its first window connects.
     agents = {},
+    // The agent store (agent-store.js) of the agents not in the image, and how
+    // an agent's availability is checked again once it is installed.
+    agentStore,
+    checkAvailable = async () => {},
     // What the shell terminal adds to the project's environment, so that an
     // agent typed there calls through the key proxy (egress.js shellKeyEnvironment).
     shellEnvironment = {},
@@ -788,7 +802,12 @@ export async function startBridge(options) {
     typeof key === 'string' ? [...runtimes.values()].find((runtime) => key.startsWith(`${runtime.name}-`)) : undefined;
   // What the windows show of the agents (_codeflower/agents), sent to all of
   // them again when it changes: an agent starts or stops, or signs in.
-  const describeAgents = () => Promise.all([...runtimes.values()].map((runtime) => runtime.describe()));
+  // Each time anew whether each agent is in the agent store: one installed or
+  // removed there (`codeflower agents remove`) since shows as it is now.
+  const describeAgents = async () => {
+    await Promise.all([...runtimes.keys()].map((name) => checkAvailable(name).catch(() => {})));
+    return Promise.all([...runtimes.values()].map((runtime) => runtime.describe()));
+  };
   let agentsTimer;
   const agentsChanged = () => {
     agentsTimer ??= setTimeout(() => {
@@ -1460,6 +1479,7 @@ export async function startBridge(options) {
     };
     const usage = createUsage({
       costEstimate: agent.costEstimate === true,
+      cumulativeTokens: agent.cumulativeTokens === true,
       saved: savedUsage,
       onChange() {
         usageTimer ??= setTimeout(() => {
@@ -1479,31 +1499,40 @@ export async function startBridge(options) {
     const usageSnapshot = () => usage.snapshot((sessionId) => sessionKey(agentName, sessionId));
 
     // The login's limits, read beside the agent: Codex's from a separate
-    // app-server, Claude's as its `/usage` reads them. When a window asks for
-    // the usage (opening or focusing a chat) and after Codex's turns, whose
-    // limits come no other way; at most once a minute, with the last read made
-    // when the minute is over.
-    const readLimits = agent.limitsCommand
-      ? () =>
-          readCodexLimits(agent.limitsCommand(), agentEnvironment(environment, agent.env)).then((response) =>
-            usage.codexRateLimits(response)
-          )
-      : agent.readUsage
-        ? () => agent.readUsage().then((response) => usage.claudeUsage(response))
-        : undefined;
+    // app-server, Copilot's from a separate headless process (readLimits),
+    // Claude's as its `/usage` reads them. When a window asks for the usage
+    // (opening or focusing a chat) and after the turns of the agents whose
+    // limits come no other way (limitsAfterTurns); at most once a minute, with
+    // the last read made when the minute is over.
+    const readLimits = agent.readLimits
+      ? () => agent.readLimits({ env: agentEnvironment(environment, agent.env) }).then((result) => usage.accountLimits(result))
+      : agent.limitsCommand
+        ? () =>
+            readCodexLimits(agent.limitsCommand(), agentEnvironment(environment, agent.env)).then((response) =>
+              usage.codexRateLimits(response)
+            )
+        : agent.readUsage
+          ? () => agent.readUsage().then((response) => usage.claudeUsage(response))
+          : undefined;
+    const limitsAfterTurns = Boolean(agent.limitsCommand || agent.readLimits);
     let limitsReading;
     let limitsReadAt = 0;
     let limitsTimer;
     // Asked again during a read, which may predate what was spent since.
     let limitsAgain = false;
-    const refreshLimits = () => {
+    // After a turn, the limits are read again once the last read is a minute
+    // old. A window asking (`polled`) waits for the agent's own interval, if
+    // it has one (Copilot's starts a process for each read), and is not
+    // scheduled: the window asks again.
+    const refreshLimits = ({ polled = false } = {}) => {
       if (!readLimits || usage.authKind === 'api_key' || closing) return;
       if (limitsReading) {
-        limitsAgain = true;
+        if (!polled) limitsAgain = true;
         return;
       }
-      const wait = limitsReadAt + LIMITS_INTERVAL_MS - Date.now();
+      const wait = limitsReadAt + (polled ? (agent.limitsPollMs ?? LIMITS_INTERVAL_MS) : LIMITS_INTERVAL_MS) - Date.now();
       if (wait > 0) {
+        if (polled) return;
         limitsTimer ??= setTimeout(() => {
           limitsTimer = undefined;
           refreshLimits();
@@ -1528,9 +1557,16 @@ export async function startBridge(options) {
 
     const childRunning = (child) => child.exitCode === null && child.signalCode === null;
 
+    // The sign-in an agent reads only when it starts: keys (setCredentials),
+    // or an account (accountSignedIn: Copilot's GitHub sign-in).
+    const signedInForStart = async () =>
+      agent.accountSignedIn ? Boolean(await agent.accountSignedIn()) : agent.signedIn ? Boolean(await agent.signedIn()) : true;
+    // The running agent started without it, and it is there now.
+    const restartPending = async () => Boolean(agentHost?.withoutKeys) && (await signedInForStart().catch(() => false));
+
     const startAgent = async () => {
-      // Agents signed in with keys read them only at start.
-      const withoutKeys = Boolean(agent.setCredentials) && !(await agent.signedIn());
+      // Agents signed in with keys, or to an account they read at start, read them only then.
+      const withoutKeys = Boolean(agent.setCredentials || agent.accountSignedIn) && !(await signedInForStart());
       const command = await agent.command();
       // dsh's usage plugin reports token counts on a pipe of their own.
       const usageFd = agent.usageFd;
@@ -1574,6 +1610,12 @@ export async function startBridge(options) {
         // that sent the latest one.
         prompts: new Map(),
         prompters: new Map(),
+        // Per session: setting changes the agent has not answered yet, and the
+        // prompts that wait for them (settingStarted).
+        settling: new Map(),
+        // Per session: a load or resume on its way, which another window's
+        // waits for, to reattach (an agent may refuse a second: Copilot).
+        loading: new Map(),
         // Per session: prompts the bridge sent whose user message the agent's
         // own events (watch) have not reported yet; any other is the terminal's.
         ownPrompts: new Map(),
@@ -1675,6 +1717,10 @@ export async function startBridge(options) {
         if (stdoutBuffer.trim()) log('ACP child exited with an incomplete stdio frame');
         if (code !== 0 && code !== null) log(`${agentName} exited with status ${code}`);
         else if (signal) log(`${agentName} exited on signal ${signal}`);
+        for (const { waiting } of started.settling.values()) for (const { cancel } of waiting) cancel();
+        started.settling.clear();
+        for (const { done } of started.loading.values()) done();
+        started.loading.clear();
         for (const sessionId of started.prompts.keys()) dropPrompts(started, sessionId);
         // A turn the exit ended did not finish: the prompts after it wait for a window.
         for (const request of started.requests.values()) {
@@ -1825,19 +1871,60 @@ export async function startBridge(options) {
           webSocket
         );
       };
-      if (!prompt) return send();
+      if (!prompt) {
+        if (SETTING_METHODS.has(method) && typeof sessionId === 'string') settingStarted(host, sessionId);
+        if (RELOADS.includes(method) && typeof sessionId === 'string') {
+          // Another window's load of the chat is on its way: this window
+          // reattaches once it is done (or loads it, if that failed), as an
+          // agent may refuse a second load (Copilot).
+          const loading = host.loading.get(sessionId);
+          if (loading && request.client) {
+            void loading.loaded.then(() =>
+              host.sessions.has(sessionId)
+                ? attachSession(host, request.client, request.id, sessionId, host.sessions.get(sessionId)).then(() => drainQueue(sessionId))
+                : sendRequest(host, request, webSocket)
+            );
+            return;
+          }
+          if (!loading) {
+            let done;
+            const loaded = new Promise((resolve) => (done = resolve));
+            host.loading.set(sessionId, { loaded, done });
+          }
+        }
+        return send();
+      }
+      const cancel = () =>
+        request.client
+          ? request.client.send({ jsonrpc: '2.0', id: request.id, result: { stopReason: 'cancelled' } })
+          : request.reject(new Error('The prompt was cancelled before it started'));
+      // After the chat's setting changes the agent has not answered yet.
+      const start = () => {
+        const settling = host.settling.get(sessionId);
+        if (settling) settling.waiting.push({ send, cancel });
+        else send();
+      };
       const queue = host.prompts.get(sessionId);
       if (!queue) {
         host.prompts.set(sessionId, []);
-        return send();
+        return start();
       }
-      queue.push({
-        send,
-        cancel: () =>
-          request.client
-            ? request.client.send({ jsonrpc: '2.0', id: request.id, result: { stopReason: 'cancelled' } })
-            : request.reject(new Error('The prompt was cancelled before it started'))
-      });
+      queue.push({ send: start, cancel });
+    };
+
+    // A chat's prompt waits for the setting changes sent before it: an agent
+    // may run it on the settings it had (Copilot answers a model change only
+    // after the turn sent behind it, which ran on the model before).
+    const settingStarted = (host, sessionId) => {
+      const settling = host.settling.get(sessionId) ?? { pending: 0, waiting: [] };
+      settling.pending += 1;
+      host.settling.set(sessionId, settling);
+    };
+    const settingEnded = (host, sessionId) => {
+      const settling = host.settling.get(sessionId);
+      if (!settling || --settling.pending > 0) return;
+      host.settling.delete(sessionId);
+      for (const { send } of settling.waiting) send();
     };
 
     // A chat's turn ended: its next prompt starts.
@@ -2178,7 +2265,7 @@ export async function startBridge(options) {
             promptEnded(host, sessionId);
             queueTurnEnded(sessionId, 'end_turn');
             // A turn typed in Codex's terminal UI spends its quota too.
-            if (agent.limitsCommand) refreshLimits();
+            if (limitsAfterTurns) refreshLimits();
           }, TERMINAL_TURN_SETTLE_MS).unref();
           return;
         }
@@ -2527,7 +2614,7 @@ export async function startBridge(options) {
     const startInitialSession = async () => {
       const signedIn = async () => (agent.signedIn ? agent.signedIn() : true);
       if (!(await signedIn())) log(`The run's task waits until ${agent.label ?? agentName} is signed in: connect and sign in`);
-      while (!closing && (!(await signedIn()) || agentHost?.withoutKeys)) {
+      while (!closing && (!(await signedIn()) || (await restartPending()))) {
         await new Promise((resolve) => setTimeout(resolve, signInPollMs).unref());
       }
       if (closing) return;
@@ -2940,6 +3027,16 @@ export async function startBridge(options) {
           return;
         }
         host.requests.delete(requestKey(message.id));
+        // Its prompts go on once the windows have heard the change.
+        if (SETTING_METHODS.has(request.method)) queueMicrotask(() => settingEnded(host, request.params?.sessionId));
+        // Windows waiting for the chat to load reattach once it is remembered.
+        if (RELOADS.includes(request.method)) {
+          const loading = host.loading.get(request.params?.sessionId);
+          if (loading) {
+            host.loading.delete(request.params.sessionId);
+            queueMicrotask(loading.done);
+          }
+        }
         if (message.error && retryWithoutMcp(host, request, message.error)) return;
         if (message.error && chatLost(host, request, message)) return;
         const turn = request.method === 'session/prompt' ? endTurn(request, message) : undefined;
@@ -3185,13 +3282,15 @@ export async function startBridge(options) {
     // A prompt's answer: what the turn added to the session's usage, which a
     // prompt result without counts (dsh) gets from the bridge.
     const endTurn = (request, message) => {
-      // Codex's quota comes no other way, also after a failed turn, which
-      // is how one that hit the limit ends.
-      if (agent.limitsCommand) refreshLimits();
+      // Codex's and Copilot's quota comes no other way, also after a failed
+      // turn, which is how one that hit the limit ends.
+      if (limitsAfterTurns) refreshLimits();
       const sessionId = request.params?.sessionId;
       if (message.error || typeof sessionId !== 'string' || !protocolObject(message.result)) return undefined;
       const turn = usage.turnEnded(sessionId, message.result);
-      if (turn?.usage && !protocolObject(message.result.usage)) message.result.usage = turn.usage;
+      if (turn?.usage && (agent.cumulativeTokens === true || !protocolObject(message.result.usage))) {
+        message.result.usage = turn.usage;
+      }
       return turn;
     };
 
@@ -3498,7 +3597,17 @@ export async function startBridge(options) {
       terminal.once('error', (error) => output(`\r\nCould not start the sign-in: ${error.message}\r\n`));
       terminal.once('close', (code, signal) => {
         self.terminals.delete(terminalId);
-        // The sign-in may have worked.
+        // The sign-in may have worked. An agent that reads it only at start
+        // and started without it ends, as the windows' Restart does, if no
+        // chat is working: the next window to connect starts it signed in.
+        void (async () => {
+          const host = agentHost;
+          if (code === 0 && host && !host.retiring && !activity.running && (await restartPending())) {
+            log(`${agent.label ?? agentName} signed in: restarting it to take the sign-in`);
+            host.retiring = true;
+            endChild(host.child);
+          }
+        })();
         agentsChanged();
         self.send({
           jsonrpc: '2.0',
@@ -3618,7 +3727,7 @@ export async function startBridge(options) {
         case '_codeflower/usage':
           respond(usageSnapshot());
           // The login's limits, if the last read is old; the notification brings them.
-          refreshLimits();
+          refreshLimits({ polled: true });
           break;
         case '_codeflower/sessions/transcript': {
           const directory = requireSessions();
@@ -3931,7 +4040,7 @@ export async function startBridge(options) {
         id: agentName,
         name: agent.label ?? agentName,
         ...agent.presentation,
-        ...(agent.unavailable ? { unavailable: agent.unavailable } : {}),
+        ...(agent.unavailable ? { unavailable: agent.unavailable, ...(await agentStore?.describe(agentName)) } : {}),
         signedIn: signed,
         credentials: agent.setCredentials ? 'keys' : 'agent',
         running: Boolean(agentHost),
@@ -3939,7 +4048,7 @@ export async function startBridge(options) {
         // subagent settings it reads at start.
         restartPending:
           Boolean(agentHost) &&
-          ((agentHost.withoutKeys && signed) || JSON.stringify(subagentEffects().env) !== JSON.stringify(startedSubagentEnv)),
+          ((await restartPending()) || JSON.stringify(subagentEffects().env) !== JSON.stringify(startedSubagentEnv)),
         capabilities: capabilities()
       };
     };
@@ -4269,6 +4378,24 @@ export async function startBridge(options) {
         case '_codeflower/agents':
           respond({ agents: await describeAgents() });
           break;
+        case '_codeflower/agents/install': {
+          // An agent the image runs from the agent store, installed while
+          // the sandbox runs: progress to every window, then it can start.
+          const name = params?.agent;
+          if (typeof name !== 'string' || !runtimes.has(name)) throw new InvalidRequest(`Unknown agent: ${name}`);
+          if (!agentStore?.installable(name)) throw new InvalidRequest(`${name} is not one the image installs`);
+          const progress = (id, state) => {
+            broadcast({ jsonrpc: '2.0', method: '_codeflower/agents/progress', params: { agent: id, ...state } });
+            agentsChanged();
+          };
+          respond({ started: !agentStore.installed(name) });
+          agentStore
+            .install(name, progress)
+            .then(() => checkAvailable(name))
+            .catch(() => {})
+            .finally(() => agentsChanged());
+          break;
+        }
         case '_codeflower/actions/list':
           respond({ actions });
           break;

@@ -1,6 +1,6 @@
 ---
 name: codeflower-sketch
-description: Draw schematic scientific figures (study designs, workflows, pathways, graphical abstracts, overview figures) as editable SVG with icons from the user's icon gallery (Servier Medical Art, SciDraw). Use whenever the user asks for an illustration, schematic, sketch, graphical abstract or an icon, or wants to find, import or credit icons. Not for data plots: use matplotlib for those.
+description: Draw schematic scientific figures (study designs, workflows, pathways, graphical abstracts, overview figures) as editable SVG with icons from the user's icon gallery (Servier Medical Art, SciDraw). Use whenever the user asks for an illustration, schematic, sketch, graphical abstract or an icon, or wants to find, import or credit icons. Not for data plots; use matplotlib for those.
 ---
 
 # Schematic figures with codeflower-sketch

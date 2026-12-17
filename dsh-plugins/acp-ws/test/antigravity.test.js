@@ -69,11 +69,6 @@ test('turns off its self-updater, the copy being read-only and updated by the ap
   assert.equal((await setup(t)).antigravity.env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true');
 });
 
-test('is missing until the app binds it in', async (t) => {
-  assert.match(await (await setup(t)).antigravity.missing(), /codeflower pull/);
-  assert.equal(await (await setup(t, { launch: '/tmp/fake-agent.js' })).antigravity.missing(), undefined);
-});
-
 test('is signed in with a Google sign-in, unless a failed refresh emptied the token', async (t) => {
   const { antigravity, home } = await setup(t);
   assert.equal(await antigravity.signedIn(), false);

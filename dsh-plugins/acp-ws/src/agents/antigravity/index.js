@@ -46,12 +46,6 @@ export default function antigravity({ descriptor, home, launch, nodePath, enviro
     async command() {
       return run('acp', ...(telemetry ? [] : ['--disable-telemetry']));
     },
-    // The app downloads it and binds it in; says what is missing, if anything.
-    async missing() {
-      if (launch.endsWith('.js') || (await exists(launch))) return undefined;
-      return 'Antigravity is not installed in this sandbox. The code flower app downloads it and binds it in ' +
-        'when it starts a worker: update the app, or run `codeflower pull` where there is internet access.';
-    },
     async signedIn() {
       return Boolean(await this.authKind());
     },

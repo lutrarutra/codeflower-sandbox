@@ -94,6 +94,27 @@ jobs:
           cache-from: type=gha,scope=linux-amd64
           cache-to: type=gha,mode=max,scope=linux-amd64
 
+      - name: Install the agents with the image's installer
+        if: steps.filter.outputs.image == 'true' || github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir -p /tmp/agent-store
+          docker run --rm --user "$(id -u):$(id -g)" -v /tmp/agent-store:/opt/codeflower/agent-store \
+            --entrypoint codeflower-agents codeflower-sandbox:ci install all
+          du -sh /tmp/agent-store/*
+          docker run --rm -v /tmp/agent-store:/opt/codeflower/agent-store:ro --entrypoint sh codeflower-sandbox:ci -c '
+            set -e
+            if codeflower-agents list | grep "not installed"; then exit 1; fi
+            dsh --version
+            claude --version
+            (cd /opt/codeflower/runtime && node --input-type=module -e "await import(\"@anthropic-ai/claude-agent-sdk\")")
+            codex --version
+            opencode --version
+            test -x /opt/codeflower/bin/agy
+            # Copilot runs from its unpacked copy in the store: nothing of it lands in the home.
+            HOME=/tmp/copilot-home copilot help environment > /dev/null
+            test ! -e /tmp/copilot-home/.cache/copilot/pkg
+          '
+
       - name: Check the agent runtimes in the image
         if: steps.filter.outputs.image == 'true' || github.event_name == 'workflow_dispatch'
         run: |
@@ -103,18 +124,22 @@ jobs:
             python --version
             uv --version
             rg --version
-            # Claude Code is not in the image: the app binds it into these folders.
-            test -d /opt/codeflower/agents/claude
-            test -z "$(ls -A /opt/codeflower/runtime/node_modules/@anthropic-ai/claude-agent-sdk)"
-            ! ls -d /opt/codeflower/runtime/node_modules/@anthropic-ai/claude-agent-sdk-* 2>/dev/null
-            # Nor Antigravity: the app binds it into this empty folder, as `agy`.
-            test -d /opt/codeflower/agents/antigravity
-            test -z "$(ls -A /opt/codeflower/agents/antigravity)"
-            test -L /opt/codeflower/bin/agy
-            codex --version
-            dsh --version
-            opencode --version
-            test -f /opt/codeflower/licenses/opencode.txt
+            # The agents are not in the image: its paths to them are links into the
+            # agent store, which resolve once codeflower-agents installed them.
+            test -f /opt/codeflower/agents.json
+            test -d /opt/codeflower/agent-store -a -z "$(ls -A /opt/codeflower/agent-store)"
+            test -f /opt/codeflower/agent-locks/dsh/package-lock.json
+            for link in /opt/codeflower/agents/claude /opt/codeflower/agents/antigravity \
+                /opt/codeflower/runtime/node_modules/@deepseek-ai/dsh \
+                /opt/codeflower/runtime/node_modules/@anthropic-ai/claude-agent-sdk \
+                /opt/codeflower/runtime/node_modules/@openai/codex-linux-x64 \
+                /opt/codeflower/runtime/node_modules/opencode-linux-x64-baseline \
+                /opt/codeflower/runtime/node_modules/@github/copilot-linux-x64 \
+                /opt/codeflower/runtime/copilot-cache; do
+              test -L "$link" -a ! -e "$link"
+            done
+            test -L /opt/codeflower/bin/agy -a -L /opt/codeflower/bin/claude
+            codeflower-agents list
             test -x /opt/codeflower/entrypoint.sh
             CODEFLOWER_AGENT=codex CODEFLOWER_MOUNTS="[]" codeflower-doctor --write-startup /tmp/environment.md
             CODEFLOWER_ENVIRONMENT_FILE=/tmp/environment.md codeflower-doctor
@@ -150,12 +175,12 @@ jobs:
             printf "[]\n" > /tmp/audit/targets.yaml && codeflower-audit check --dir /tmp/audit | grep -q "OK: 0 targets"
           '
 
-      # dsh from the pruned runtime, with the profile and usage patch the bridge gives it:
-      # a package it needs that the Dockerfile removed fails here, not in a chat.
+      # dsh as codeflower-agents installed it, with the profile and usage patch the bridge gives it:
+      # a package it needs that the installer leaves out fails here, not in a chat.
       - name: Start dsh over ACP as the bridge does
         if: steps.filter.outputs.image == 'true' || github.event_name == 'workflow_dispatch'
         run: |
-          docker run --rm -i --entrypoint sh codeflower-sandbox:ci -s <<'EOF'
+          docker run --rm -i -v /tmp/agent-store:/opt/codeflower/agent-store:ro --entrypoint sh codeflower-sandbox:ci -s <<'EOF'
           set -e
           export DSH_HOME=/tmp/dsh-home
           node - <<'JS'

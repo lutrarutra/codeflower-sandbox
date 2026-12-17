@@ -49,15 +49,3 @@ test('reads the turns Claude Code starts by itself from its async tasks', async 
   assert.equal(claude.autonomousTurn({ sessionUpdate: 'agent_message_chunk' }), undefined);
 });
 
-test('says Claude Code is missing until both the SDK and the CLI are there', async (t) => {
-  const { claude, modules, executable } = await setup(t);
-  assert.match(await claude.missing(), /Claude Code is not installed/);
-
-  await mkdir(join(modules, '@anthropic-ai', 'claude-agent-sdk'), { recursive: true });
-  await writeFile(join(modules, '@anthropic-ai', 'claude-agent-sdk', 'package.json'), '{}');
-  assert.match(await claude.missing(), /codeflower pull/);
-
-  await mkdir(join(executable, '..'), { recursive: true });
-  await writeFile(executable, '');
-  assert.equal(await claude.missing(), undefined);
-});

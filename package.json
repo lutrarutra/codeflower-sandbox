@@ -3,18 +3,17 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@deepseek-ai/dsh": "0.2.2-rc.5",
     "@agentclientprotocol/claude-agent-acp": "0.117.1",
     "@agentclientprotocol/codex-acp": "2.15.0",
     "@openai/codex": "0.177.4"
   },
   "optionalDependencies": {
+    "@github/copilot-linux-arm64": "1.0.127",
+    "@github/copilot-linux-x64": "1.0.127",
     "opencode-linux-arm64": "1.19.6",
     "opencode-linux-x64-baseline": "1.19.6"
   },
   "overrides": {
-    "@modelcontextprotocol/client": "2.2.0",
-    "fflate": "0.8.3",
     "zod": "4.6.7"
   },
   "license": "MIT"

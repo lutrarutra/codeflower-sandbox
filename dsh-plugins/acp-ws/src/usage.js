@@ -157,6 +157,59 @@ export function codexLimits(response) {
   return { limits, ...(credits ? { credits } : {}), ...(plan ? { plan } : {}) };
 }
 
+// GitHub Copilot's quota types; another type is named after itself.
+const COPILOT_QUOTA_LABELS = {
+  premium_interactions: 'Monthly',
+  chat: 'Monthly chat',
+  completions: 'Monthly completions'
+};
+
+const isoFromDate = (value) => {
+  if (typeof value !== 'string' || !value) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+};
+
+/**
+ * Copilot's `account.getQuota` result (copilot-quota.js): one limit for each
+ * quota type with an entitlement. Its plan's premium or AI-credit allowance,
+ * `premium_interactions`, resets monthly; unlimited, it says so as credits.
+ * Chat and completions are unlimited on paid plans and counted on Copilot
+ * Free only.
+ */
+export function copilotQuota(response) {
+  const snapshots = object(response?.quotaSnapshots) ? Object.entries(response.quotaSnapshots) : [];
+  const limits = [];
+  let credits;
+  for (const [type, snapshot] of snapshots) {
+    if (!object(snapshot)) continue;
+    const unlimited = snapshot.isUnlimitedEntitlement === true || snapshot.entitlementRequests === -1;
+    if (unlimited) {
+      if (type === 'premium_interactions') credits = { unlimited: true };
+      continue;
+    }
+    const entitlement = snapshot.entitlementRequests;
+    const usedPercent = Number.isFinite(snapshot.remainingPercentage)
+      ? Math.max(0, 100 - snapshot.remainingPercentage)
+      : Number.isFinite(entitlement) && entitlement > 0 && Number.isFinite(snapshot.usedRequests)
+        ? (snapshot.usedRequests / entitlement) * 100
+        : null;
+    const exhausted = usedPercent !== null && usedPercent >= 100;
+    // Past the allowance, a budget for additional usage keeps it going.
+    const goesOn = snapshot.usageAllowedWithExhaustedQuota === true || snapshot.overageAllowedWithExhaustedQuota === true;
+    const overage = Number.isFinite(snapshot.overage) && snapshot.overage > 0 ? snapshot.overage : 0;
+    const name = COPILOT_QUOTA_LABELS[type] ?? type.replaceAll('_', ' ').replace(/^./, (first) => first.toUpperCase());
+    limits.push({
+      id: type === 'premium_interactions' ? 'monthly' : type,
+      label: overage ? `${name}, ${Math.round(overage * 100) / 100} additional` : name,
+      usedPercent,
+      resetsAt: isoFromDate(snapshot.resetDate),
+      ...(exhausted ? { status: goesOn ? 'allowed_warning' : 'rejected' } : {})
+    });
+  }
+  return { limits, ...(credits ? { credits } : {}) };
+}
+
 /** The agents' `_auth/status_update` (Claude Code, Codex): who pays for the tokens. */
 export function authFromStatus(status) {
   if (!object(status) || typeof status.kind !== 'string') return undefined;
@@ -180,8 +233,14 @@ export function authFromStatus(status) {
  * recorded and grow with each turn; quota and the login are account-wide and
  * outlive the worker in `saved()`.
  */
-export function createUsage({ costEstimate = false, saved, onChange = () => {}, onAccountChange = () => {} } = {}) {
-  // Session id -> { tokens, cost?, context?, lastCost?, pending?, turnCost?, seeded }
+export function createUsage({
+  costEstimate = false,
+  cumulativeTokens = false,
+  saved,
+  onChange = () => {},
+  onAccountChange = () => {}
+} = {}) {
+  // Session id -> { tokens, cost?, context?, lastCost?, lastTokens?, pending?, turnCost?, seeded }
   const sessions = new Map();
   let auth = object(saved?.auth) ? saved.auth : undefined;
   const limits = new Map((Array.isArray(saved?.limits) ? saved.limits : []).map((limit) => [limit.id, limit]));
@@ -220,6 +279,14 @@ export function createUsage({ costEstimate = false, saved, onChange = () => {}, 
     limitsUpdatedAt = new Date().toISOString();
   };
 
+  function accountLimits({ limits: next = [], credits: nextCredits, plan } = {}) {
+    limits.clear();
+    setLimits(next);
+    credits = nextCredits;
+    if (plan && auth?.kind !== 'api_key' && auth?.plan !== plan) auth = { ...auth, kind: 'subscription', plan };
+    accountChanged();
+  }
+
   function claudeRateLimit(info) {
     const next = claudeLimits(info);
     if (!next.length) return;
@@ -233,6 +300,7 @@ export function createUsage({ costEstimate = false, saved, onChange = () => {}, 
       const state = session(sessionId);
       // A resumed or loaded session runs a new agent query, whose cost starts over.
       state.lastCost = undefined;
+      state.lastTokens = undefined;
       if (state.seeded) return;
       state.seeded = true;
       state.tokens = addTokens(state.tokens, stored?.tokens);
@@ -276,7 +344,17 @@ export function createUsage({ costEstimate = false, saved, onChange = () => {}, 
      */
     turnEnded(sessionId, result) {
       const state = session(sessionId);
-      const tokens = tokenCounts(result?.usage) ?? state.pending;
+      let tokens = tokenCounts(result?.usage);
+      if (tokens && cumulativeTokens) {
+        // Copilot's counts are the session's since this agent opened it: the
+        // turn's are what they grew by; smaller ones mean it started over.
+        const last = state.lastTokens;
+        state.lastTokens = tokens;
+        if (last && TOKEN_FIELDS.every((field) => tokens[field] >= last[field])) {
+          tokens = Object.fromEntries(TOKEN_FIELDS.map((field) => [field, tokens[field] - last[field]]));
+        }
+      }
+      tokens ??= state.pending;
       const cost = state.turnCost;
       state.pending = undefined;
       state.turnCost = undefined;
@@ -316,14 +394,14 @@ export function createUsage({ costEstimate = false, saved, onChange = () => {}, 
     },
 
     codexRateLimits(response) {
-      const { limits: next, credits: nextCredits, plan } = codexLimits(response);
-      // Codex lists the windows that apply now, so stale ones go.
-      limits.clear();
-      setLimits(next);
-      credits = nextCredits;
-      if (plan && auth?.kind !== 'api_key' && auth?.plan !== plan) auth = { ...auth, kind: 'subscription', plan };
-      accountChanged();
+      accountLimits(codexLimits(response));
     },
+
+    /**
+     * The login's whole quota as an agent's reader gives it (readLimits:
+     * limits, credits, plan): what it no longer lists has gone.
+     */
+    accountLimits,
 
     get limitsUpdatedAt() {
       return limitsUpdatedAt;

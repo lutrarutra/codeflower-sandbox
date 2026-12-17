@@ -17,6 +17,8 @@ const fakeLogin = fileURLToPath(new URL('./fake-login.js', import.meta.url));
 const input = createInterface({ input: process.stdin });
 // A restarted worker's agent names its chats on from here, so they are not taken for earlier ones.
 let nextSession = Number(process.env.FAKE_ACP_FIRST_SESSION) || 1;
+// Chats loaded (session/load) in this process.
+const loaded = new Set();
 let nextRequest = 1;
 let pendingPrompt;
 const sessionStarts = new Map();
@@ -327,8 +329,14 @@ input.on('line', async (line) => {
     }
     case 'session/set_config_option': {
       const { sessionId, configId, value } = message.params;
-      settings.set(sessionId, { mode: 'default', effort: 'medium', ...settings.get(sessionId), [configId]: value });
-      send({ jsonrpc: '2.0', id: message.id, result: { configOptions: configOptions(sessionId) } });
+      // A "slow" value is answered late, as Copilot answers a model change
+      // after a while; the change counts only then.
+      const answer = () => {
+        settings.set(sessionId, { mode: 'default', effort: 'medium', ...settings.get(sessionId), [configId]: value });
+        send({ jsonrpc: '2.0', id: message.id, result: { configOptions: configOptions(sessionId) } });
+      };
+      if (value === 'slow') setTimeout(answer, 300);
+      else answer();
       break;
     }
     case 'session/prompt': {
@@ -608,6 +616,11 @@ input.on('line', async (line) => {
         reply(message.params.sessionId, message.id, JSON.stringify(sessionStarts.get(message.params.sessionId) ?? null));
         break;
       }
+      // The settings this turn runs with.
+      if (text === 'what settings') {
+        reply(message.params.sessionId, message.id, JSON.stringify(settings.get(message.params.sessionId) ?? null));
+        break;
+      }
       if (text === 'what meta') {
         reply(message.params.sessionId, message.id, JSON.stringify(sessionMeta.get(message.params.sessionId)));
         break;
@@ -768,13 +781,21 @@ input.on('line', async (line) => {
     case 'session/load': {
       // Like agents without session/resume: the history comes back first.
       const { sessionId } = message.params;
+      // A "slow-" chat loads late and, as Copilot, only once.
+      if (sessionId.startsWith('slow-') && loaded.has(sessionId)) {
+        send({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: `Session ${sessionId} is already loaded` } });
+        break;
+      }
+      loaded.add(sessionId);
       if (!tasks.has(sessionId)) tasks.set(sessionId, { systemPrompt: null });
       send({
         jsonrpc: '2.0',
         method: 'session/update',
         params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'replayed history' } } }
       });
-      send({ jsonrpc: '2.0', id: message.id, result: { configOptions: configOptions(sessionId), ...mcpEcho(message) } });
+      const answer = () => send({ jsonrpc: '2.0', id: message.id, result: { configOptions: configOptions(sessionId), ...mcpEcho(message) } });
+      if (sessionId.startsWith('slow-')) setTimeout(answer, 300);
+      else answer();
       break;
     }
     default:

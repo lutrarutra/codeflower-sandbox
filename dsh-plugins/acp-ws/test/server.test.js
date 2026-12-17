@@ -784,6 +784,28 @@ test('runs only the terminal sign-ins the agent announced', async (t) => {
   await closeSocket(socket);
 });
 
+test('an agent that reads its sign-in only at start restarts after a terminal sign-in', async (t) => {
+  // As Copilot: started signed out, it would refuse chats until it starts again.
+  let configDir;
+  const credentials = () => readFile(join(configDir, '.credentials.json')).then(() => true, () => false);
+  const { claude } = createAgents({ nodePath: process.execPath, launch: { claude: fakeAgent }, environment: process.env });
+  const agent = { ...claude, signedIn: credentials, accountSignedIn: credentials };
+  const { bridge, environment } = await startTestBridge(t, { agent });
+  configDir = environment.CLAUDE_CONFIG_DIR;
+  const socket = await openSocket(bridge.address);
+  const closed = new Promise((resolve) => socket.once('close', (code) => resolve(code)));
+  await initialize(socket, { _meta: { 'terminal-auth': true }, auth: { terminal: true } });
+  const { terminalId } = (await call(socket, '_codeflower/terminal/start', { methodId: 'claude-ai-login', columns: 80, rows: 24 })).result;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await call(socket, '_codeflower/terminal/input', { terminalId, data: 'CODE-42\r' });
+  // The agent ends, and its windows with it; the next to connect starts it signed in.
+  assert.equal(await closed, 1011);
+  const again = await openSocket(bridge.address);
+  await initialize(again);
+  assert.equal(typeof (await call(again, 'session/new', { cwd: '/workspace', mcpServers: [] })).result.sessionId, 'string');
+  await closeSocket(again);
+});
+
 test("offers windows only the sign-in methods the agent's index.js keeps", async (t) => {
   // Antigravity keeps its terminal sign-in; the fake agent's key method goes.
   const { bridge } = await startTestBridge(t, { agentName: 'antigravity' });
@@ -2219,6 +2241,65 @@ test('tracks token counts, cost, and quota, and records them with the session', 
   await closeSocket(socket);
 });
 
+test('two windows opening a chat at once both get it, loaded once', async (t) => {
+  const { bridge } = await startTestBridge(t);
+  const first = await openSocket(bridge.address);
+  const second = await openSocket(bridge.address);
+  await initialize(first);
+  await initialize(second);
+  // The fake agent loads a "slow-" chat late and refuses to load it twice, as Copilot does.
+  const params = { sessionId: 'slow-1', cwd: '/workspace', mcpServers: [] };
+  const [one, two] = await Promise.all([call(first, 'session/load', params), call(second, 'session/load', params)]);
+  assert.equal(one.error, undefined);
+  assert.equal(two.error, undefined, two.error?.message);
+  await closeSocket(first);
+  await closeSocket(second);
+});
+
+test('a prompt sent right after a change of settings runs with the change', async (t) => {
+  const { bridge } = await startTestBridge(t);
+  const socket = await openSocket(bridge.address);
+  await initialize(socket);
+  const sessionId = (await call(socket, 'session/new', { cwd: '/workspace', mcpServers: [] })).result.sessionId;
+  // Sent at once, as a window does: the agent answers the change late.
+  const changed = call(socket, 'session/set_config_option', { sessionId, configId: 'effort', value: 'slow' });
+  const answer = call(socket, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'what settings' }] });
+  const reply = await receive(socket, (message) => message.method === 'session/update' && message.params?.update?.sessionUpdate === 'agent_message_chunk');
+  assert.equal(JSON.parse(text(reply)).effort, 'slow');
+  assert.equal((await changed).error, undefined);
+  assert.equal((await answer).result.stopReason, 'end_turn');
+  await closeSocket(socket);
+});
+
+test("a window asking for usage reads the limits at the agent's own interval", async (t) => {
+  // Two bridges: one whose agent reads at any age (limitsPollMs 0), one with
+  // the bridge's minute. The second window's ask reads only on the first.
+  for (const [limitsPollMs, reads] of [
+    [0, 2],
+    [undefined, 1]
+  ]) {
+    const { claude } = createAgents({ nodePath: process.execPath, launch: { claude: fakeAgent }, environment: process.env });
+    let count = 0;
+    const agent = {
+      ...claude,
+      readUsage: undefined,
+      limitsPollMs,
+      readLimits: async () => ({ limits: [{ id: 'monthly', label: 'Monthly', usedPercent: ++count, resetsAt: '2027-01-01T00:00:00.000Z' }] })
+    };
+    const { bridge } = await startTestBridge(t, { agent });
+    const socket = await openSocket(bridge.address);
+    await initialize(socket);
+    await call(socket, '_codeflower/usage');
+    await waitFor(() => count === 1);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await call(socket, '_codeflower/usage');
+    await waitFor(() => count === reads);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(count, reads, `limitsPollMs ${limitsPollMs}`);
+    await closeSocket(socket);
+  }
+});
+
 test("gives dsh's turns the token counts its usage plugin reports", async (t) => {
   const { bridge } = await startTestBridge(t, { agentName: 'dsh' });
   const socket = await openSocket(bridge.address);
@@ -2238,6 +2319,20 @@ test("gives dsh's turns the token counts its usage plugin reports", async (t) =>
   assert.deepEqual(usage.auth, { kind: 'api_key' });
   assert.equal(usage.costEstimate, false);
   assert.equal(usage.totals.tokens.totalTokens, 19);
+  await closeSocket(socket);
+});
+
+test("gives windows each turn's counts when the agent reports a running total (Copilot's)", async (t) => {
+  const { claude } = createAgents({ nodePath: process.execPath, launch: { claude: fakeAgent }, environment: process.env });
+  const { bridge } = await startTestBridge(t, { agent: { ...claude, readUsage: undefined, cumulativeTokens: true } });
+  const socket = await openSocket(bridge.address);
+  await initialize(socket);
+  const sessionId = (await call(socket, 'session/new', { cwd: '/workspace', mcpServers: [] })).result.sessionId;
+  const prompt = () => call(socket, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'use tokens' }] });
+  assert.equal((await prompt()).result.usage.totalTokens, 170);
+  // The same total again: the turn added nothing.
+  assert.equal((await prompt()).result.usage.totalTokens, 0);
+  assert.equal((await call(socket, '_codeflower/usage')).result.totals.tokens.totalTokens, 170);
   await closeSocket(socket);
 });
 

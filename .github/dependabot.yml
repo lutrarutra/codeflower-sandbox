@@ -12,6 +12,7 @@ updates:
     directories:
       - /
       - /dsh-plugins/acp-ws
+      - /agents/dsh
     schedule:
       interval: weekly
     groups:

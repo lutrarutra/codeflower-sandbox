@@ -19,7 +19,8 @@ const AGENT_PACKAGES = {
   codex: { name: '@openai/codex' },
   dsh: { name: '@deepseek-ai/dsh' },
   opencode: { name: 'opencode-linux-*' },
-  antigravity: { download: 'antigravity' }
+  antigravity: { download: 'antigravity' },
+  copilot: { name: '@github/copilot-linux-*' }
 };
 
 export const DOWNLOADS_DIRECTORY = '/opt/codeflower/agents';

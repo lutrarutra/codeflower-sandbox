@@ -259,3 +259,53 @@ test('an unknown agent is refused, and one that cannot run says why', async (t) 
   assert.equal(described.unavailable, 'Claude Code is not installed in this sandbox.');
   control.close();
 });
+
+test('an agent installed while the sandbox runs becomes available, with progress to every window', async (t) => {
+  const environment = { ...process.env, CODEFLOWER_TOKEN: token };
+  const all = createAgents({ nodePath: process.execPath, launch: { claude: fakeAgent, codex: fakeAgent }, environment });
+  const claudeAgent = { ...all.claude, unavailable: 'Claude Code is not installed in this sandbox: press Install.' };
+  let installed = false;
+  // The agent store: Claude Code installs in two steps of progress.
+  const agentStore = {
+    installable: (id) => id === 'claude',
+    installed: () => installed,
+    describe: async () => (installed ? {} : { install: { available: true, version: '1.0.0', state: 'none' } }),
+    async install(id, onChange) {
+      onChange(id, { state: 'installing', received: 50, total: 100 });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      installed = true;
+      onChange(id, { state: 'done' });
+    }
+  };
+  const checkAvailable = async (name) => {
+    if (name !== 'claude') return;
+    if (installed) delete claudeAgent.unavailable;
+    else claudeAgent.unavailable = 'Claude Code is not installed in this sandbox: press Install.';
+  };
+  const bridge = await startTwoAgents(t, { agents: { claude: claudeAgent, codex: all.codex }, agentStore, checkAvailable });
+  const control = await connect(bridge);
+  const [before] = (await call(control, '_codeflower/agents')).result.agents;
+  assert.deepEqual(before.install, { available: true, version: '1.0.0', state: 'none' });
+  assert.equal((await call(control, '_codeflower/agents/install', { agent: 'codex' })).error?.message, 'codex is not one the image installs');
+
+  const progress = receive(control, (message) => message.method === '_codeflower/agents/progress' && message.params.state === 'installing');
+  const available = receive(
+    control,
+    (message) => message.method === '_codeflower/agents' && !message.params.agents[0].unavailable && !message.params.agents[0].install
+  );
+  assert.deepEqual((await call(control, '_codeflower/agents/install', { agent: 'claude' })).result, { started: true });
+  assert.deepEqual((await progress).params, { agent: 'claude', state: 'installing', received: 50, total: 100 });
+  await available;
+
+  // Its window now connects and stays.
+  const claude = await connect(bridge, 'claude');
+  const closed = await Promise.race([once(claude, 'close').then(() => true), new Promise((resolve) => setTimeout(() => resolve(false), 300))]);
+  assert.equal(closed, false);
+  claude.close();
+
+  // Removed from the store (`codeflower agents remove`): the next list says so.
+  installed = false;
+  const [removed] = (await call(control, '_codeflower/agents')).result.agents;
+  assert.equal(removed.unavailable, 'Claude Code is not installed in this sandbox: press Install.');
+  control.close();
+});

@@ -1,6 +1,7 @@
 // Pins the Antigravity CLI release that Google's release manifests name (its
 // newest) in the Dockerfile's ARG defaults: the version, and each Linux
-// archive's URL and sha512. The app downloads and checks it from the labels.
+// archive's URL and sha512. codeflower-agents downloads and checks it from
+// /opt/codeflower/agents.json, which the Dockerfile writes from them.
 //   node scripts/antigravity-pin.mjs MANIFESTS_URL Dockerfile
 import { readFile, writeFile } from 'node:fs/promises';
 

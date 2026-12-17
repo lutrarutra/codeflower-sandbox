@@ -422,7 +422,10 @@ export async function runTask({
     if (attached) progressEvent('text', { text });
     else out.write(text);
   };
-  const usage = createUsage({ costEstimate: agent.costEstimate === true });
+  const usage = createUsage({
+    costEstimate: agent.costEstimate === true,
+    cumulativeTokens: agent.cumulativeTokens === true
+  });
   const usageSnapshot = () => {
     const { sessions: _sessions, ...account } = usage.snapshot();
     return account;
@@ -557,16 +560,23 @@ export async function runTask({
 
   let limitsReading;
   let limitsReadAt = 0;
+  // The login's limits, for the agents whose limits come no other way: Codex's
+  // from a separate app-server, Copilot's from a separate headless process.
+  const readLimits = agent.readLimits
+    ? () => agent.readLimits({ env: agentEnvironment(environment, agent.env) }).then((result) => usage.accountLimits(result))
+    : agent.limitsCommand
+      ? () =>
+          readCodexLimits(agent.limitsCommand(), agentEnvironment(environment, agent.env)).then((response) =>
+            usage.codexRateLimits(response)
+          )
+      : undefined;
   const refreshLimits = () => {
-    if (!agent.limitsCommand || usage.authKind === 'api_key' || limitsReading) return;
+    if (!readLimits || usage.authKind === 'api_key' || limitsReading) return;
     if (Date.now() - limitsReadAt < 60_000) return;
     limitsReadAt = Date.now();
-    limitsReading = readCodexLimits(agent.limitsCommand(), agentEnvironment(environment, agent.env))
-      .then((response) => {
-        usage.codexRateLimits(response);
-        reportUsage();
-      })
-      .catch((error) => log(`Could not read Codex's rate limits: ${error.message}`))
+    limitsReading = readLimits()
+      .then(() => reportUsage())
+      .catch((error) => log(`Could not read ${agent.label}'s rate limits: ${error.message}`))
       .finally(() => {
         limitsReading = undefined;
       });
@@ -851,11 +861,16 @@ export async function runTask({
   try {
     const initialized = await call('initialize', {
       protocolVersion: 1,
-      clientCapabilities: {
-        fs: { readTextFile: false, writeTextFile: false },
-        terminal: false,
-        ...subagentAdapter?.clientCapabilities
-      },
+      // A task runs unattended: an agent that tells people from automation
+      // (Copilot) hears so from its taskClientCapabilities.
+      clientCapabilities: mergeMeta(
+        {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+          ...subagentAdapter?.clientCapabilities
+        },
+        agent.taskClientCapabilities
+      ),
       clientInfo: { name: 'codeflower-task', version: '1' }
     });
     sessionInfo.reported(initialized?.agentInfo);

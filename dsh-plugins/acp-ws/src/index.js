@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { AGENT_NAMES, createAgents, ENDPOINTS_VARIABLE, PROVIDED_KEYS_VARIABLE } from './agents.js';
+import { createAgentStore } from './agent-store.js';
 import { readActions } from './actions.js';
 import { MCP_SERVERS_VARIABLE, parseMcpServers } from './mcp.js';
 import { PLUGINS_FETCH_VARIABLE, PLUGINS_VARIABLE, createPlugins, parsePlugins, runFetch } from './plugins.js';
@@ -107,7 +108,18 @@ const keyForwarder = keyProxy.agents.length
     })
   : undefined;
 if (keyForwarder) useKeyProxy(agents, keyProxy.agents, storedKeys, keyForwarder.port);
-const shellEnvironment = keyForwarder ? await shellKeyEnvironment(agents, keyProxy.agents, storedKeys) : {};
+// What the shell terminal needs for those agents, and for the agents that
+// always set it up (shellAlways: Copilot's own variables and wrapper).
+const shellAgents = [
+  ...(keyForwarder ? keyProxy.agents.filter((name) => storedKeys.has(name)) : []),
+  ...Object.keys(agents).filter((name) => agents[name].shellAlways)
+];
+const shellEnvironment = shellAgents.length
+  ? await shellKeyEnvironment(agents, [...new Set(shellAgents)], new Set(shellAgents)).catch((error) => {
+      process.stderr.write(`Could not prepare the shell terminal's agent settings: ${error.message}\n`);
+      return {};
+    })
+  : {};
 
 // MCP servers from the app's config. Their env and headers may hold secrets,
 // so the variable leaves the environment too; the bridge gives them to the
@@ -132,12 +144,16 @@ delete process.env[PLUGINS_VARIABLE];
 const FETCH_PLUGINS = process.env[PLUGINS_FETCH_VARIABLE] === '1';
 delete process.env[PLUGINS_FETCH_VARIABLE];
 
-// An agent installed outside the image (Claude Code) says when it is
-// missing: the others run, and its windows hear why it cannot.
-for (const name of AGENT_NAMES) {
-  const missing = await agents[name].missing?.();
+// The agents, none of them in the image, are in the agent store when
+// installed (agent-store.js): one that is not cannot run, the others do, and
+// its windows hear why and can install it, after which it runs.
+const agentStore = createAgentStore({ log: (message) => process.stderr.write(`${message}\n`) });
+async function checkAvailable(name) {
+  const missing = agentStore.missing(name, agents[name].label) ?? (await agents[name].missing?.());
   if (missing) agents[name].unavailable = missing;
+  else delete agents[name].unavailable;
 }
+for (const name of AGENT_NAMES) await checkAvailable(name);
 if (agentName && agents[agentName].unavailable) throw new Error(agents[agentName].unavailable);
 
 // Each agent's plugins in the project's plugins/. An isolated sandbox reaches
@@ -297,6 +313,8 @@ const bridge = await startBridge({
   slurmJobId: process.env.CODEFLOWER_SLURM_JOB_ID,
   sessionsDirectory: requiredEnvironment('CODEFLOWER_SESSIONS_DIR'),
   agents,
+  agentStore,
+  checkAvailable,
   shellEnvironment,
   initialPrompt,
   // `codeflower run`: the agent its task is for.

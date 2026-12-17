@@ -23,7 +23,7 @@ steps below and let them do it.
    mcp_servers:
      docs:
        url: https://mcp.example.org/mcp
-       transport: http          # the default; sse works for Claude Code and OpenCode only
+       transport: http          # the default; sse works for Claude Code, OpenCode and Copilot only
        headers: { Authorization: "Bearer <token>" }
    ```
 

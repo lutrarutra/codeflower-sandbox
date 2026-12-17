@@ -1,16 +1,26 @@
 # syntax=docker/dockerfile:1
 
-# Claude Code is not in the image: its license does not allow passing it on.
-# The app downloads this version of the Claude Agent SDK and its CLI for each
-# machine and binds them in (see the label below). It must be the version the
-# Claude ACP adapter pins in package-lock.json; the build checks that.
+# The agents are not in the image: the image pins their versions
+# (the labels and /opt/codeflower/agents.json below) and codeflower-agents
+# installs them into the agent store, /opt/codeflower/agent-store, which the
+# app mounts from its agents folder (read-only in sandboxes; plain Docker uses
+# a volume). The image's paths to each agent are links into the store, so an
+# agent installed while a sandbox runs is there at once.
+# Claude Code: the Claude Agent SDK version the Claude ACP adapter pins in
+# package-lock.json (the build checks that), and its CLI.
 ARG CLAUDE_AGENT_SDK_VERSION=0.3.341
+# DeepSeek Harness: the version agents/dsh/package-lock.json pins; that
+# lockfile is in the image, and codeflower-agents installs its packages.
+ARG DSH_VERSION=0.2.2-rc.5
+# Codex, OpenCode and GitHub Copilot CLI: the versions package-lock.json pins
+# (the build checks those too; npm installs them for the build only).
+ARG CODEX_VERSION=0.177.4
+ARG OPENCODE_VERSION=1.19.6
+ARG COPILOT_VERSION=1.0.127
 # codeflower-audit, for paper audits (the audit stage below).
 ARG CODEFLOWER_AUDIT_VERSION=v0.5.0
-# Antigravity CLI is not in the image either: Google's terms do not allow
-# passing it on. The app downloads this release for each machine, checks it
-# against the hash and binds it in (see the labels below). `make antigravity-pin`
-# sets these from Google's release manifests.
+# Antigravity CLI: the release codeflower-agents downloads and checks against
+# the hash. `make antigravity-pin` sets these from Google's release manifests.
 ARG ANTIGRAVITY_VERSION=1.5.31
 ARG ANTIGRAVITY_URL_AMD64=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-6688508300099584/linux-x64/cli_linux_x64.tar.gz
 ARG ANTIGRAVITY_SHA512_AMD64=b9ac5518d117a83a2e785a9d8e82f923a3b90fc2babf412fce90d374d82627a1b40e3b54896420e70b2cb2ecbdd92ba83f14b1400ca543d377da1ade3437bb9b
@@ -18,35 +28,55 @@ ARG ANTIGRAVITY_URL_ARM64=https://storage.googleapis.com/antigravity-public/anti
 ARG ANTIGRAVITY_SHA512_ARM64=1d9356f01104f43ad851009ad0afd28edf909fe8e3d217469714841a44e38f788617468fa46990b95a53d3e56b7fe3602b76dc8781364215ddd6d498cd1527b9
 
 FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS dsh-runtime
+ARG DSH_VERSION
 ARG CLAUDE_AGENT_SDK_VERSION
+ARG CODEX_VERSION
+ARG OPENCODE_VERSION
+ARG COPILOT_VERSION
 
-# Harness runtimes: DeepSeek Harness, the Claude Code and Codex ACP adapters,
-# the codex CLI used for sign-in, and OpenCode. Exact versions are pinned in package.json.
+# Harness runtimes: the Claude Code and Codex ACP adapters and Codex's
+# launcher. Exact versions are pinned in package.json; dsh's in its own.
 WORKDIR /opt/codeflower/runtime
 COPY package.json package-lock.json ./
-RUN locked=$(node -p 'require("./package-lock.json").packages["node_modules/@anthropic-ai/claude-agent-sdk"].version') \
-    && if [ "$locked" != "$CLAUDE_AGENT_SDK_VERSION" ]; then \
-         echo "package-lock.json has @anthropic-ai/claude-agent-sdk $locked: set CLAUDE_AGENT_SDK_VERSION to it" >&2; exit 1; \
-       fi
-# Then only what the agents load on this platform stays: not Claude Code (the
-# empty folder is where the app binds the SDK), nor dsh's web app, its
-# LibreOffice and its optional experimental bundles with their speech model
-# (dsh runs as an ACP agent only, and the codeflower profile switches none of
-# them on), node-pty's and sharp's builds for other systems, Codex's voice
-# mode, source maps and type declarations.
-# OpenCode comes as one native binary per CPU (the x86_64 build without AVX2, as
-# cluster nodes vary); npm installs this machine's, linked as .bin/opencode.
+COPY agents/dsh/package-lock.json /tmp/dsh-lock.json
+RUN pinned() { \
+      locked=$(node -p "require('${4:-./package-lock.json}').packages['node_modules/$1'].version"); \
+      if [ "$locked" != "$2" ]; then echo "package-lock.json has $1 $locked: set $3 to it" >&2; exit 1; fi; \
+    } \
+    && pinned @deepseek-ai/dsh "$DSH_VERSION" DSH_VERSION /tmp/dsh-lock.json \
+    && pinned @anthropic-ai/claude-agent-sdk "$CLAUDE_AGENT_SDK_VERSION" CLAUDE_AGENT_SDK_VERSION \
+    && pinned @openai/codex "$CODEX_VERSION" CODEX_VERSION \
+    && pinned opencode-linux-arm64 "$OPENCODE_VERSION" OPENCODE_VERSION \
+    && pinned opencode-linux-x64-baseline "$OPENCODE_VERSION" OPENCODE_VERSION \
+    && pinned @github/copilot-linux-arm64 "$COPILOT_VERSION" COPILOT_VERSION \
+    && pinned @github/copilot-linux-x64 "$COPILOT_VERSION" COPILOT_VERSION
+# Then the agents go: each one's package becomes a link to its folder in the
+# agent store (S/ID/VERSION-PLATFORM, as codeflower-agents installs it), which
+# resolves once it is installed: dsh (its packages in the folder's
+# node_modules, where Node finds its imports; .bin/dsh), the Claude Agent SDK
+# (its CLI is CLAUDE_CODE_EXECUTABLE), Codex's native build (its launcher
+# @openai/codex stays), OpenCode's (the x86_64 build without AVX2, as cluster
+# nodes vary) and GitHub Copilot CLI's, linked as .bin/opencode and
+# .bin/copilot, and Copilot's unpacked copy of itself, where
+# COPILOT_PKG_CACHE_HOME below points. Source maps and type declarations go too.
 RUN npm ci --omit=dev --no-audit --no-fund \
+    && S=/opt/codeflower/agent-store \
+    && P=linux-$(dpkg --print-architecture) \
+    && N=linux-$(node -p process.arch) \
+    && OPENCODE=opencode-$N && if [ "$N" = linux-x64 ]; then OPENCODE=opencode-linux-x64-baseline; fi \
     && cd node_modules \
-    && ln -s "../$(ls -d opencode-linux-*)/bin/opencode" .bin/opencode \
-    && .bin/opencode --version \
-    && rm -rf @anthropic-ai/claude-agent-sdk @anthropic-ai/claude-agent-sdk-* \
-    && mkdir @anthropic-ai/claude-agent-sdk \
-    && rm -rf @deepseek-ai/libreoffice-kit* @deepseek-ai/dsh-experimental-* sherpa-onnx-* \
-              @deepseek-ai/dsh-web-app @deepseek-ai/dsh-web-frontend @deepseek-ai/dsh-client-ui-* \
-    && find node-pty/prebuilds -mindepth 1 -maxdepth 1 ! -name "linux-$(node -p process.arch)" -exec rm -rf {} + \
-    && rm -rf @img/*musl* @img/sharp-wasm32 \
-    && rm -rf @openai/codex-linux-*/vendor/*/codex-resources/voice \
+    && mkdir -p @deepseek-ai \
+    && ln -s "$S/dsh/$DSH_VERSION-$P/node_modules/@deepseek-ai/dsh" @deepseek-ai/dsh \
+    && ln -sf ../@deepseek-ai/dsh/lib/bin.js .bin/dsh \
+    && rm -rf @anthropic-ai/claude-agent-sdk @anthropic-ai/claude-agent-sdk-* @openai/codex-linux-* opencode-linux-* @github/copilot-linux-* \
+    && ln -s "$S/claude/$CLAUDE_AGENT_SDK_VERSION-$P/sdk" @anthropic-ai/claude-agent-sdk \
+    && ln -s "$S/codex/$CODEX_VERSION-$P/package" "@openai/codex-$N" \
+    && ln -s "$S/opencode/$OPENCODE_VERSION-$P/package" "$OPENCODE" \
+    && ln -sf "../$OPENCODE/bin/opencode" .bin/opencode \
+    && mkdir -p @github \
+    && ln -s "$S/copilot/$COPILOT_VERSION-$P/package" "@github/copilot-$N" \
+    && ln -sf "../@github/copilot-$N/copilot" .bin/copilot \
+    && ln -s "$S/copilot/$COPILOT_VERSION-$P/cache" /opt/codeflower/runtime/copilot-cache \
     && find . \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' \) -delete
 
 WORKDIR /opt/codeflower/acp-ws
@@ -89,7 +119,11 @@ FROM scratch AS page
 COPY --from=page-build /ui/dist-web /
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+ARG DSH_VERSION
 ARG CLAUDE_AGENT_SDK_VERSION
+ARG CODEX_VERSION
+ARG OPENCODE_VERSION
+ARG COPILOT_VERSION
 ARG ANTIGRAVITY_VERSION
 ARG ANTIGRAVITY_URL_AMD64
 ARG ANTIGRAVITY_SHA512_AMD64
@@ -100,13 +134,19 @@ ARG MINIFORGE_VERSION=26.9.4-1
 ARG MINIFORGE_SHA256_X86_64=571b410272cc434f28bc6c5c49ca8ffd4a4d1bcba9f57f1b6baccdb46446cfcc
 ARG MINIFORGE_SHA256_AARCH64=1f4e2f1898c054dd35133f778b92794116c28af330e5d5936d56d5f765401db4
 
-# The Claude Agent SDK version the app downloads and binds in for Claude Code.
-LABEL codeflower.claude-agent-sdk=$CLAUDE_AGENT_SDK_VERSION
-# The Antigravity CLI release the app downloads and binds in: its version, and
-# per platform the archive's URL and sha512 ("URL sha512:HEX").
-LABEL codeflower.antigravity-cli=$ANTIGRAVITY_VERSION \
-      codeflower.antigravity-cli.linux-amd64="$ANTIGRAVITY_URL_AMD64 sha512:$ANTIGRAVITY_SHA512_AMD64" \
-      codeflower.antigravity-cli.linux-arm64="$ANTIGRAVITY_URL_ARM64 sha512:$ANTIGRAVITY_SHA512_ARM64"
+# The agents the image runs from the agent store, at these versions: the app
+# mounts its agents folder there (codeflower.agent-store) and installs these
+# versions with codeflower-agents. Older images named Claude Code's and
+# Antigravity's under codeflower.claude-agent-sdk and codeflower.antigravity-cli,
+# which the app bound in one by one; this one has neither, so an older app
+# binds nothing onto the links.
+LABEL codeflower.agent-store=1 \
+      codeflower.agent.dsh=$DSH_VERSION \
+      codeflower.agent.claude=$CLAUDE_AGENT_SDK_VERSION \
+      codeflower.agent.codex=$CODEX_VERSION \
+      codeflower.agent.opencode=$OPENCODE_VERSION \
+      codeflower.agent.copilot=$COPILOT_VERSION \
+      codeflower.agent.antigravity=$ANTIGRAVITY_VERSION
 # The image runs batch jobs (job.sh) and has codeflower-job, which the app checks before it offers jobs.
 LABEL codeflower.jobs=1
 # The bridge takes CODEFLOWER_KEY_PROXY: the app keeps the agents' API keys and adds them to their requests.
@@ -119,6 +159,8 @@ ENV LANG=C.UTF-8 \
     PIP_NO_CACHE_DIR=1 \
     RENV_CONFIG_PAK_ENABLED=TRUE \
     AGY_CLI_DISABLE_AUTO_UPDATE=true \
+    COPILOT_AUTO_UPDATE=false \
+    COPILOT_PKG_CACHE_HOME=/opt/codeflower/runtime/copilot-cache \
     PATH="/opt/codeflower/bin:/opt/conda/bin:/opt/codeflower/runtime/node_modules/.bin:$PATH"
 
 WORKDIR /opt/codeflower
@@ -296,22 +338,47 @@ COPY templates /opt/codeflower/templates
 COPY skills /opt/codeflower/skills
 COPY --from=audit /skill /opt/codeflower/skills/codeflower-audit
 COPY browser/bundle.json /opt/codeflower/browser/bundle.json
-# Licenses of what the image includes without them (OpenCode's npm builds).
+# Licenses of what the image includes without them.
 COPY licenses /opt/codeflower/licenses
 # Reports dsh's token counts to the bridge (agents.js adds it with --patch).
 COPY dsh-plugins/usage /opt/codeflower/dsh-usage
+# The lockfile of dsh's packages, which codeflower-agents installs.
+COPY agents/dsh/package.json agents/dsh/package-lock.json /opt/codeflower/agent-locks/dsh/
 
 # Bind targets must exist in the image on Apptainer installs without underlay.
 # The user's folders are mounted one level below /data/{input,output,code,skills},
 # which such installs cannot create: they need underlay (Apptainer's default).
-# /data/icons is the user's icon gallery (codeflower-sketch); /repro/* are reproduce.sh's folders. Claude Code goes to
-# /opt/codeflower/agents/claude and its SDK into the empty folder in node_modules;
-# `claude` on the PATH is its CLI. Antigravity goes to /opt/codeflower/agents/antigravity,
-# as `agy` on the PATH (its self-updater is off: the copy is read-only and the app updates it).
+# /data/icons is the user's icon gallery (codeflower-sketch); /repro/* are reproduce.sh's folders;
+# /opt/codeflower/agent-store is the agent store. Claude Code is
+# /opt/codeflower/agents/claude, its CLI `claude` on the PATH; Antigravity is
+# /opt/codeflower/agents/antigravity, `agy` on the PATH (its self-updater is
+# off: the copy is read-only and codeflower-agents installs the next): links
+# into the store. /opt/codeflower/agents.json pins what codeflower-agents installs.
 RUN mkdir -p /codeflower-state /codeflower-net /data/input /data/output /data/code /data/skills /data/icons \
-        /repro/pipeline /repro/data /repro/work /repro/out \
-        /opt/codeflower/agents/claude /opt/codeflower/agents/antigravity \
+        /repro/pipeline /repro/data /repro/work /repro/out /opt/codeflower/agent-store /opt/codeflower/agents \
+    && S=/opt/codeflower/agent-store \
+    && P=linux-$(dpkg --print-architecture) \
+    && ln -s "$S/claude/$CLAUDE_AGENT_SDK_VERSION-$P" /opt/codeflower/agents/claude \
+    && ln -s "$S/antigravity/$ANTIGRAVITY_VERSION-$P" /opt/codeflower/agents/antigravity \
     && ln -s /opt/codeflower/agents/claude/claude /opt/codeflower/bin/claude \
-    && ln -s /opt/codeflower/agents/antigravity/antigravity /opt/codeflower/bin/agy
+    && ln -s /opt/codeflower/agents/antigravity/antigravity /opt/codeflower/bin/agy \
+    && case "$P" in \
+         linux-amd64) ANTIGRAVITY_URL=$ANTIGRAVITY_URL_AMD64 ANTIGRAVITY_SHA512=$ANTIGRAVITY_SHA512_AMD64 ;; \
+         linux-arm64) ANTIGRAVITY_URL=$ANTIGRAVITY_URL_ARM64 ANTIGRAVITY_SHA512=$ANTIGRAVITY_SHA512_ARM64 ;; \
+         *) echo "No agents for $P" >&2; exit 1 ;; \
+       esac \
+    && P=$P DSH_VERSION=$DSH_VERSION ANTIGRAVITY_URL=$ANTIGRAVITY_URL ANTIGRAVITY_SHA512=$ANTIGRAVITY_SHA512 node -e ' \
+         const e = process.env; \
+         const agents = { \
+           dsh: { name: "DeepSeek Harness", version: e.DSH_VERSION, lockfile: "agent-locks/dsh/package-lock.json" }, \
+           claude: { name: "Claude Code", version: e.CLAUDE_AGENT_SDK_VERSION }, \
+           codex: { name: "Codex", version: e.CODEX_VERSION }, \
+           opencode: { name: "OpenCode", version: e.OPENCODE_VERSION }, \
+           copilot: { name: "Copilot", version: e.COPILOT_VERSION }, \
+           antigravity: { name: "Antigravity", version: e.ANTIGRAVITY_VERSION, url: e.ANTIGRAVITY_URL, sha512: e.ANTIGRAVITY_SHA512 } \
+         }; \
+         for (const [id, agent] of Object.entries(agents)) if (!agent.version) throw new Error(`no version for ${id}`); \
+         process.stdout.write(JSON.stringify({ platform: e.P, store: "/opt/codeflower/agent-store", agents }, null, 2) + "\n"); \
+       ' > /opt/codeflower/agents.json
 
 ENTRYPOINT ["/opt/codeflower/entrypoint.sh"]

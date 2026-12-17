@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { readCodexLimits } from '../src/codex-limits.js';
-import { authFromStatus, claudeLimits, claudeUsageLimits, codexLimits, createUsage, dshTokens, tokenCounts } from '../src/usage.js';
+import { authFromStatus, claudeLimits, claudeUsageLimits, codexLimits, copilotQuota, createUsage, dshTokens, tokenCounts } from '../src/usage.js';
 
 const fakeAppServer = fileURLToPath(new URL('../fixtures/fake-app-server.js', import.meta.url));
 
@@ -93,6 +93,58 @@ test("Codex's rate limits are named by their window", () => {
   assert.deepEqual(codexLimits({ rateLimits: { credits: { unlimited: false, balance: 42 } } }).credits, { unlimited: false, balance: '42' });
 });
 
+test("Copilot's quota is its plan's monthly allowance, and Copilot Free's chat and completions", () => {
+  const snapshot = (fields) => ({
+    isUnlimitedEntitlement: false,
+    entitlementRequests: 1500,
+    usedRequests: 0,
+    usageAllowedWithExhaustedQuota: false,
+    remainingPercentage: 100,
+    overage: 0,
+    overageAllowedWithExhaustedQuota: false,
+    resetDate: '2027-01-01',
+    ...fields
+  });
+  // Used up, with no budget for more: rejected; with one, it goes on as additional usage.
+  assert.deepEqual(copilotQuota({ quotaSnapshots: { premium_interactions: snapshot({ remainingPercentage: 0, usedRequests: 1500 }) } }).limits, [
+    { id: 'monthly', label: 'Monthly', usedPercent: 100, resetsAt: '2027-01-01T00:00:00.000Z', status: 'rejected' }
+  ]);
+  assert.deepEqual(
+    copilotQuota({ quotaSnapshots: { premium_interactions: snapshot({ remainingPercentage: 0, overage: 42.5, overageAllowedWithExhaustedQuota: true }) } }).limits,
+    [{ id: 'monthly', label: 'Monthly, 42.5 additional', usedPercent: 100, resetsAt: '2027-01-01T00:00:00.000Z', status: 'allowed_warning' }]
+  );
+  // Unlimited: no percentage to show, the credits say so.
+  assert.deepEqual(copilotQuota({ quotaSnapshots: { premium_interactions: snapshot({ isUnlimitedEntitlement: true, entitlementRequests: -1 }) } }), {
+    limits: [],
+    credits: { unlimited: true }
+  });
+  // Copilot Free counts chat and completions; without a percentage, from the counts.
+  const free = copilotQuota({
+    quotaSnapshots: {
+      chat: snapshot({ entitlementRequests: 50, usedRequests: 5, remainingPercentage: undefined }),
+      completions: snapshot({ entitlementRequests: 2000, remainingPercentage: 75 }),
+      some_new_type: snapshot({ remainingPercentage: 90, resetDate: 'not a date' })
+    }
+  }).limits;
+  assert.deepEqual(free.map(({ id, label, usedPercent, resetsAt }) => [id, label, usedPercent, resetsAt]), [
+    ['chat', 'Monthly chat', 10, '2027-01-01T00:00:00.000Z'],
+    ['completions', 'Monthly completions', 25, '2027-01-01T00:00:00.000Z'],
+    ['some_new_type', 'Some new type', 10, null]
+  ]);
+  assert.deepEqual(copilotQuota(undefined), { limits: [] });
+  assert.deepEqual(copilotQuota({ quotaSnapshots: { chat: null } }), { limits: [] });
+});
+
+test("an agent's reader replaces the login's whole quota", () => {
+  const usage = createUsage();
+  usage.accountLimits({ limits: [{ id: 'monthly', label: 'Monthly', usedPercent: 10, resetsAt: null }, { id: 'chat', label: 'Chat', usedPercent: 1, resetsAt: null }] });
+  usage.accountLimits({ limits: [{ id: 'monthly', label: 'Monthly', usedPercent: 20, resetsAt: null }], credits: { unlimited: false }, plan: 'pro' });
+  const { limits, credits, auth } = usage.snapshot();
+  assert.deepEqual(limits.map((limit) => [limit.id, limit.usedPercent]), [['monthly', 20]]);
+  assert.deepEqual(credits, { unlimited: false });
+  assert.deepEqual(auth, { kind: 'subscription', plan: 'pro' });
+});
+
 test('the login tells subscriptions from keys', () => {
   assert.deepEqual(authFromStatus({ kind: 'account', label: 'ChatGPT Plus', account: { plan: 'plus', email: 'a@b.c' } }), {
     kind: 'subscription',
@@ -126,6 +178,28 @@ test('a session adds up its turns and a running cost that starts over', () => {
   assert.equal(usage.snapshot().totals.tokens.totalTokens, 15);
   assert.equal(usage.snapshot().totals.cost.amount.toFixed(2), '0.85');
   assert.ok(changes > 0);
+});
+
+test("a session's running counts (Copilot's) give each turn what they grew by", () => {
+  const usage = createUsage({ cumulativeTokens: true });
+  const turn = (inputTokens, cachedReadTokens, outputTokens) =>
+    usage.turnEnded('s', { stopReason: 'end_turn', usage: { inputTokens, cachedReadTokens, outputTokens } }).usage;
+  usage.opened('s');
+  assert.equal(turn(24752, 0, 16).inputTokens, 24752);
+  assert.deepEqual(turn(49647, 24576, 115), {
+    inputTokens: 24895,
+    outputTokens: 99,
+    cachedReadTokens: 24576,
+    cachedWriteTokens: 0,
+    thoughtTokens: 0,
+    totalTokens: 49570
+  });
+  // Opened again by a new Copilot: its counts start over.
+  usage.opened('s');
+  assert.equal(turn(25352, 24576, 83).inputTokens, 25352);
+  // Smaller counts without an opening also mean it started over.
+  assert.equal(turn(100, 0, 1).inputTokens, 100);
+  assert.equal(usage.snapshot().sessions[0].tokens.inputTokens, 24752 + 24895 + 25352 + 100);
 });
 
 test("keeps the context when a cancelled turn reports it empty (OpenCode's)", () => {

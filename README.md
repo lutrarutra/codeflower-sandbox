@@ -20,11 +20,13 @@
   <a href="https://docs.codeflower.app">docs.codeflower.app</a>
 </p>
 
-The container image a code flower worker runs: Claude Code, Codex, DeepSeek Harness, OpenCode and
-Antigravity, the tools they use to work on your data, and the bridge that connects VS Code and the browser
-to them over one authenticated WebSocket. Claude Code and Antigravity themselves are not in the image, as
-their terms do not allow passing them on: the code flower app downloads them for your machine and mounts
-them into workers.
+The container image a code flower worker runs: the tools agents use to work on your data, the bridge
+that connects VS Code and the browser to them over one authenticated WebSocket, and the installer of the
+agents themselves, none of which is in the image. DeepSeek Harness (dsh), Claude Code, Codex, OpenCode,
+Antigravity and GitHub Copilot are each downloaded, unmodified, from their publishers by `codeflower-agents` into an
+agents folder outside the image, which keeps the image small and each agent under its own terms. The image
+pins the version of each (`/opt/codeflower/agents.json`, and the labels `codeflower.agent.<id>`), and
+its paths to them are links into `/opt/codeflower/agent-store`, where the app mounts the folder read-only.
 
 ## Install
 
@@ -41,14 +43,38 @@ Releases are published for linux/amd64 and linux/arm64, tagged `X.Y.Z`, `X.Y`, `
 `sha-<commit>`. Run your own build with `codeflower sandbox --image codeflower-sandbox` (or
 `--image FILE.sif`).
 
+### Agents without the app
+
+The app installs the agents for you (`codeflower agents install codex`, or the Install button in a
+sandbox). With plain Docker, give the image a volume at the agent store and run its installer once:
+
+```sh
+docker volume create codeflower-agents
+docker run --rm -v codeflower-agents:/opt/codeflower/agent-store \
+  --entrypoint codeflower-agents ghcr.io/lutrarutra/codeflower-sandbox:0.13 install codex
+docker run -it -v codeflower-agents:/opt/codeflower/agent-store \
+  --entrypoint bash ghcr.io/lutrarutra/codeflower-sandbox:0.13 -c 'codex --version'
+```
+
+`codeflower-agents list` shows each agent's pinned version and whether it is installed, and
+`codeflower-agents install all` installs every one. The folder may be shared by images of different
+releases: each version has its own folder (`<id>/<version>-linux-<arch>`). With the store writable,
+the window's Install button runs the installer itself. To bake an agent into an image of your own
+instead, run `codeflower-agents install codex` in a `RUN` step of a `FROM` this image.
+
 ## Contents
 
 - `Dockerfile`, `entrypoint.sh`: the image and its start script, which prepares the project's
   environment and starts the bridge
-- `package.json`: the agent runtimes, pinned exactly
-- `licenses/`: the licenses of what the image includes without them (OpenCode's binaries, the
-  Single-cell best practices book in `skills/`)
 - `bin/`: commands for the agent: `codeflower-show`, `codeflower-pty`, `codeflower-env-export`,
+- `package.json`: the agents' adapters and launchers, pinned exactly; the agents themselves are links into the
+  agent store
+- `agents/dsh/`: dsh's own `package.json` and lockfile, which the image carries and `codeflower-agents` installs
+  package by package, each checked against its integrity
+- `licenses/`: the licenses of what the image includes without them (the Single-cell best practices
+  book in `skills/`); the agents outside it come with their own
+- `bin/codeflower-agents`: the agents' installer (`list`, `install ID...|all`), which the app, the
+  bridge's Install button and plain Docker users run; it reads `/opt/codeflower/agents.json`
   `codeflower-network`, `codeflower-doctor` (the worker's resources, whether the app submits batch jobs for it and, when isolated, its
   allowlist), `codeflower-job` (batch jobs the app submits, each run in a sandbox like this one), `codeflower-watch` (waits for a condition without holding the agent's turn: a command the worker runs every so often, which tells the chat when it holds), `codeflower-inventory` (describes the mounted data: formats, shapes, columns),
   `codeflower-repro` (reproducible pipeline archives) and `snakemake` (run with the project's Python)
@@ -63,11 +89,12 @@ Releases are published for linux/amd64 and linux/arm64, tagged `X.Y.Z`, `X.Y`, `
 - `dsh-plugins/acp-ws/`: the bridge: ACP over WebSocket, session recording, sign-in relay
 - `dsh-plugins/acp-ws/src/agents/<id>/`: one folder per agent: `agent.json` (name, launch script,
   home, credential variables, provider hosts) and an optional `index.js` (login checks, where a key
-  goes). To add an agent, add its folder and its adapter to `package.json` (or, for a program the
-  image may not contain, an absolute `launch` the app binds it to), then run `make agents` in the app,
-  which embeds the descriptors.
-- `scripts/antigravity-pin.mjs` (`make antigravity-pin`): pins the Antigravity CLI release the app
-  downloads, from Google's release manifests, in the Dockerfile's labels
+  goes). To add an agent, add its folder and its adapter to `package.json`; for one installed outside
+  the image, also its recipe in `bin/codeflower-agents`, its version ARG, link and label in the
+  `Dockerfile`, and its entry in `agents.json`. Then run `make agents` in the app, which embeds the
+  descriptors.
+- `scripts/antigravity-pin.mjs` (`make antigravity-pin`): pins the Antigravity CLI release
+  `codeflower-agents` downloads, from Google's release manifests, in the Dockerfile's ARGs
 
 ## Development
 

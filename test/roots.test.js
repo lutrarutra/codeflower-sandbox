@@ -13,7 +13,13 @@ function setup(t, env = {}) {
   t.after(() => rmSync(workspace, { recursive: true, force: true }));
   mkdirSync(join(workspace, 'figures'));
   writeFileSync(join(workspace, 'figures', 'umap.png'), '');
-  const { CODEX_THREAD_ID: _codex, ANTIGRAVITY_CONVERSATION_ID: _antigravity, CODEFLOWER_ROOTS_DIR: _roots, ...inherited } = process.env;
+  const {
+    CODEX_THREAD_ID: _codex,
+    ANTIGRAVITY_CONVERSATION_ID: _antigravity,
+    COPILOT_AGENT_SESSION_ID: _copilot,
+    CODEFLOWER_ROOTS_DIR: _roots,
+    ...inherited
+  } = process.env;
   const base = { ...inherited, CODEFLOWER_WORKSPACE: workspace, CODEFLOWER_AGENT_NAME: 'claude', CLAUDE_CODE_SESSION_ID: 'chat-1', ...env };
   const run = (...args) => {
     const input = typeof args.at(-1) === 'object' ? args.pop().input : undefined;
@@ -162,4 +168,10 @@ test("records Antigravity's chat from the id it exports to its commands", (t) =>
   const { run, idea } = setup(t, { CODEFLOWER_AGENT_NAME: 'antigravity', CLAUDE_CODE_SESSION_ID: '', ANTIGRAVITY_CONVERSATION_ID: 'ag-1' });
   assert.equal(run('new', 'Gemini idea', '--todo', 'x').status, 0);
   assert.deepEqual(idea(1).chats.map(({ agent, sessionId }) => ({ agent, sessionId })), [{ agent: 'antigravity', sessionId: 'ag-1' }]);
+});
+
+test("records Copilot's chat from the id it exports to its commands", (t) => {
+  const { run, idea } = setup(t, { CODEFLOWER_AGENT_NAME: 'copilot', CLAUDE_CODE_SESSION_ID: '', COPILOT_AGENT_SESSION_ID: 'cp-1' });
+  assert.equal(run('new', 'Copilot idea', '--todo', 'x').status, 0);
+  assert.deepEqual(idea(1).chats.map(({ agent, sessionId }) => ({ agent, sessionId })), [{ agent: 'copilot', sessionId: 'cp-1' }]);
 });

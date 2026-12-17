@@ -1,0 +1,518 @@
+#!/usr/local/bin/node
+// Installs the agents this image runs but does not contain: DeepSeek Harness
+// (dsh), Claude Code, Codex, OpenCode, Copilot and Antigravity. The image
+// pins each one's version in /opt/codeflower/agents.json; an agent is
+// installed into the agent store, /opt/codeflower/agent-store/<id>/<version>-<platform>/,
+// where the image's links to it point. The code flower app runs this in a
+// short container of the same image with its agents folder as the store; with
+// plain Docker, mount a volume there and run it yourself.
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createWriteStream, existsSync } from 'node:fs';
+import { chmod, mkdir, readFile, readdir, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+
+const usage = `Usage: codeflower-agents list [--json]
+       codeflower-agents install AGENT... [--store DIR] [--progress]
+
+Installs the agents this sandbox image runs but does not contain, at the
+versions the image pins, into the agent store (${'/opt/codeflower/agent-store'}).
+The code flower app does this for you (\`codeflower agents install AGENT\`, or
+Install in a chat window). With plain Docker, mount a volume at the store:
+
+  docker run --rm -v codeflower-agents:/opt/codeflower/agent-store IMAGE codeflower-agents install codex
+  docker run -it  -v codeflower-agents:/opt/codeflower/agent-store IMAGE ...
+
+Agents: dsh, claude, codex, opencode, copilot, antigravity (or all).
+
+  --store DIR   install into DIR instead
+  --progress    report as lines for a program: progress ID BYTES TOTAL,
+                done ID FOLDER, error ID MESSAGE`;
+
+// Downloads honour HTTPS_PROXY and the like: Node's fetch does with this set
+// at its start, so the command starts itself again with it.
+const PROXY_VARIABLES = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'];
+if (PROXY_VARIABLES.some((name) => process.env[name]) && !process.env.NODE_USE_ENV_PROXY) {
+  const child = spawnSync(process.execPath, process.argv.slice(1), {
+    stdio: 'inherit',
+    env: { ...process.env, NODE_USE_ENV_PROXY: '1' }
+  });
+  process.exit(child.status ?? 1);
+}
+
+const MANIFEST = process.env.CODEFLOWER_AGENTS_MANIFEST || '/opt/codeflower/agents.json';
+const REGISTRY = (process.env.CODEFLOWER_NPM_REGISTRY || 'https://registry.npmjs.org').replace(/\/+$/, '');
+// Where an installed Claude Agent SDK finds the adapter's packages it imports
+// (zod, the MCP SDK), being outside node_modules.
+const RUNTIME_MODULES = process.env.CODEFLOWER_RUNTIME_MODULES || '/opt/codeflower/runtime/node_modules';
+
+function fail(message) {
+  process.stderr.write(`codeflower-agents: ${message}\n`);
+  process.exit(2);
+}
+
+async function readManifest() {
+  let manifest;
+  try {
+    manifest = JSON.parse(await readFile(MANIFEST, 'utf8'));
+  } catch (error) {
+    fail(`could not read the image's agent pins (${MANIFEST}): ${error.message}`);
+  }
+  if (!manifest?.agents || typeof manifest.platform !== 'string') fail(`${MANIFEST} is not a list of agents`);
+  return manifest;
+}
+
+/** The folder an agent's pinned version is installed in, in the store. */
+function folderOf(manifest, id) {
+  return `${manifest.agents[id].version}-${manifest.platform}`;
+}
+
+// npm names platforms x64 and arm64; the store, like Go, amd64 and arm64.
+function npmPlatform(manifest) {
+  return manifest.platform.replace(/-amd64$/, '-x64');
+}
+
+/** How each agent is installed: npm packages (into a subfolder each), or an archive's program. */
+function recipe(manifest, id) {
+  const { version } = manifest.agents[id];
+  const platform = npmPlatform(manifest);
+  switch (id) {
+    case 'claude':
+      return {
+        packages: [
+          { name: '@anthropic-ai/claude-agent-sdk', version, into: 'sdk' },
+          { name: `@anthropic-ai/claude-agent-sdk-${platform}`, version, into: 'cli' }
+        ],
+        finish: finishClaude
+      };
+    case 'codex':
+      // The platform build is a version of @openai/codex itself.
+      return { packages: [{ name: '@openai/codex', version: `${version}-${platform}`, into: 'package' }], finish: finishCodex };
+    case 'opencode':
+      // The x86_64 build without AVX2, as cluster nodes vary.
+      return {
+        packages: [{ name: platform === 'linux-x64' ? 'opencode-linux-x64-baseline' : `opencode-${platform}`, version, into: 'package' }],
+        finish: async (folder) => chmod(join(folder, 'package/bin/opencode'), 0o755)
+      };
+    case 'copilot':
+      return { packages: [{ name: `@github/copilot-${platform}`, version, into: 'package' }], finish: finishCopilot };
+    case 'antigravity':
+      return { archive: { url: manifest.agents[id].url, sha512: manifest.agents[id].sha512, program: 'antigravity' } };
+    case 'dsh':
+      // Hundreds of packages: those of the lockfile the image carries, as
+      // npm ci would install them, but for what the bridge never loads.
+      return { lockfile: resolve(dirname(MANIFEST), manifest.agents[id].lockfile ?? ''), skip: DSH_SKIP, finish: finishDsh };
+    default:
+      return undefined;
+  }
+}
+
+// dsh runs as an ACP agent only, with the codeflower profile: not its web app,
+// its LibreOffice, nor its optional experimental bundles with their speech
+// model, which that profile switches none of on.
+const DSH_SKIP = [
+  /^@deepseek-ai\/libreoffice-kit/,
+  /^@deepseek-ai\/dsh-experimental-/,
+  /^sherpa-onnx-/,
+  /^@deepseek-ai\/dsh-web-app$/,
+  /^@deepseek-ai\/dsh-web-frontend$/,
+  /^@deepseek-ai\/dsh-client-ui-/
+];
+
+// Source maps and type declarations are never loaded; node-pty's builds for
+// other systems neither.
+async function finishDsh(folder, manifest) {
+  const modules = join(folder, 'node_modules');
+  const arch = npmPlatform(manifest).replace(/^linux-/, '');
+  const ptyBuilds = join(modules, 'node-pty/prebuilds');
+  for (const build of await readdir(ptyBuilds).catch(() => [])) {
+    if (build !== `linux-${arch}`) await rm(join(ptyBuilds, build), { recursive: true, force: true });
+  }
+  const prune = async (directory) => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) await prune(path);
+      else if (/\.(map|d\.ts|d\.mts|d\.cts)$/.test(entry.name)) await rm(path, { force: true });
+    }
+  };
+  await prune(modules);
+  if (!existsSync(join(modules, '@deepseek-ai/dsh/package.json'))) throw new Error('the lockfile did not install @deepseek-ai/dsh');
+}
+
+// Whether a lockfile entry's os, cpu and libc fit this platform, as npm
+// decides (a list of names, or of names to exclude with !).
+function fits(values, value) {
+  if (!Array.isArray(values) || !values.length) return true;
+  if (values.includes(`!${value}`)) return false;
+  const allowed = values.filter((entry) => !entry.startsWith('!'));
+  return !allowed.length || allowed.includes(value);
+}
+
+/** The packages of a lockfile to install here: path in node_modules, tarball, integrity. */
+async function lockedPackages(lockfile, manifest, skip = []) {
+  let lock;
+  try {
+    lock = JSON.parse(await readFile(lockfile, 'utf8'));
+  } catch (error) {
+    throw new Error(`could not read the image's lockfile (${lockfile}): ${error.message}`);
+  }
+  const arch = npmPlatform(manifest).replace(/^linux-/, '');
+  const name = (path) => path.slice(path.lastIndexOf('node_modules/') + 'node_modules/'.length);
+  const skipped = (path) =>
+    path
+      .split(/\/?node_modules\//)
+      .filter(Boolean)
+      .some((segment) => skip.some((pattern) => pattern.test(segment)));
+  const packages = [];
+  for (const [path, entry] of Object.entries(lock.packages ?? {})) {
+    if (!path.startsWith('node_modules/') || entry.dev || entry.link || entry.extraneous) continue;
+    if (!fits(entry.os, 'linux') || !fits(entry.cpu, arch) || !fits(entry.libc, 'glibc')) continue;
+    if (skipped(path)) continue;
+    if (!entry.resolved || !/^sha512-/.test(entry.integrity ?? '')) throw new Error(`${name(path)}: the lockfile has no tarball with a sha512 integrity`);
+    packages.push({ path, name: name(path), version: entry.version, tarball: entry.resolved.replace(/^https:\/\/registry\.npmjs\.org/, REGISTRY), integrity: entry.integrity.slice('sha512-'.length), bin: entry.bin });
+  }
+  return packages;
+}
+
+// A lockfile's packages, each checked against its integrity, into folder;
+// several downloads at a time.
+async function fetchLocked(lockfile, skip, manifest, folder, onBytes, scratch) {
+  const packages = await lockedPackages(lockfile, manifest, skip);
+  let next = 0;
+  let failure;
+  const worker = async () => {
+    while (!failure && next < packages.length) {
+      const pkg = packages[next++];
+      const file = join(scratch, `${next}.tgz`);
+      const { digest } = await download(pkg.tarball, file, onBytes(pkg.path));
+      if (digest.toString('base64') !== pkg.integrity) throw new Error(`${pkg.name} ${pkg.version}: the download does not match the lockfile's integrity hash`);
+      const directory = join(folder, pkg.path);
+      await mkdir(directory, { recursive: true });
+      untar(file, directory, ['--strip-components=1']);
+      await rm(file, { force: true });
+      // npm makes the programs packages name executable.
+      for (const program of Object.values(typeof pkg.bin === 'string' ? { [pkg.name]: pkg.bin } : (pkg.bin ?? {}))) {
+        await chmod(join(directory, program), 0o755).catch(() => {});
+      }
+    }
+  };
+  // All stopped before the caller removes the folder: the first error, after.
+  await Promise.allSettled(
+    Array.from({ length: Math.min(12, packages.length) }, () =>
+      worker().catch((error) => {
+        failure ??= error;
+      })
+    )
+  );
+  if (failure) throw failure;
+}
+
+// The CLI next to the SDK, as CLAUDE_CODE_EXECUTABLE names it; and the link
+// through which the SDK's imports reach the runtime's packages.
+async function finishClaude(folder) {
+  await rename(join(folder, 'cli/claude'), join(folder, 'claude')).catch(() => {
+    throw new Error('the Claude Code package has no CLI');
+  });
+  await chmod(join(folder, 'claude'), 0o755);
+  await rm(join(folder, 'cli'), { recursive: true, force: true });
+  await linkRuntimeModules(folder);
+}
+
+async function linkRuntimeModules(folder) {
+  const link = join(folder, 'sdk/node_modules');
+  await rm(link, { recursive: true, force: true });
+  await symlink(RUNTIME_MODULES, link);
+}
+
+// Codex's voice mode is not used.
+async function finishCodex(folder) {
+  const vendor = join(folder, 'package/vendor');
+  for (const triple of await readdir(vendor).catch(() => [])) {
+    await rm(join(vendor, triple, 'codex-resources/voice'), { recursive: true, force: true });
+  }
+}
+
+// Copilot unpacks 320 MB on its first start, into each project's home but for
+// this: unpacked once here, next to the program, where the image's
+// COPILOT_PKG_CACHE_HOME points (through its link to cache/).
+async function finishCopilot(folder) {
+  const program = join(folder, 'package/copilot');
+  await chmod(program, 0o755);
+  const home = join(tmpdir(), `codeflower-copilot-${process.pid}`);
+  await mkdir(home, { recursive: true });
+  try {
+    await run(program, ['--version'], {
+      HOME: home,
+      PATH: process.env.PATH,
+      COPILOT_SEA_EXTRACT_ONLY: '1',
+      COPILOT_CACHE_HOME: join(folder, 'cache'),
+      COPILOT_AUTO_UPDATE: 'false'
+    });
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+  if (!existsSync(join(folder, 'cache/pkg'))) throw new Error('Copilot did not unpack itself');
+}
+
+function run(command, args, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    let errors = '';
+    child.stderr.on('data', (chunk) => {
+      errors = (errors + chunk).slice(-2000);
+    });
+    child.on('error', reject);
+    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${basename(command)} exited with ${code}: ${errors.trim()}`))));
+  });
+}
+
+/** Reports progress: lines for a program (--progress), or a line per agent for a person. */
+function reporter(machine) {
+  let last = 0;
+  return {
+    start(id, name, version) {
+      if (!machine) process.stderr.write(`Installing ${name} ${version}…\n`);
+    },
+    progress(id, received, total) {
+      const now = Date.now();
+      if (!machine || (now - last < 250 && received !== total)) return;
+      last = now;
+      process.stdout.write(`progress ${id} ${received} ${total}\n`);
+    },
+    done(id, folder, already) {
+      if (machine) process.stdout.write(`done ${id} ${folder}\n`);
+      else process.stderr.write(already ? `  already installed: ${folder}\n` : `  installed: ${folder}\n`);
+    },
+    error(id, message) {
+      if (machine) process.stdout.write(`error ${id} ${message.replace(/\s+/g, ' ')}\n`);
+      else process.stderr.write(`  could not install ${id}: ${message}\n`);
+    }
+  };
+}
+
+async function getJSON(url) {
+  const response = await fetch(url, { headers: { accept: 'application/json' } });
+  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+  return response.json();
+}
+
+// A download that receives nothing for this long is dropped and tried again.
+const STALL_MS = Number(process.env.CODEFLOWER_AGENTS_STALL_MS) || 60_000;
+const ATTEMPTS = 4;
+
+// Downloads url into file, hashing it (sha512) and counting what came; a
+// dropped or stalled connection is tried again, a refusal (HTTP 4xx) not.
+async function download(url, file, onBytes) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await downloadOnce(url, file, onBytes);
+    } catch (error) {
+      onBytes(0, 0);
+      if (error.permanent || attempt >= ATTEMPTS) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
+    }
+  }
+}
+
+async function downloadOnce(url, file, onBytes) {
+  const controller = new AbortController();
+  let timer;
+  const watch = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(new Error(`${url}: nothing received for ${STALL_MS / 1000} s`)), STALL_MS);
+  };
+  watch();
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok || !response.body) {
+      const error = new Error(`${url}: HTTP ${response.status}`);
+      error.permanent = response.status >= 400 && response.status < 500;
+      throw error;
+    }
+    const total = Number(response.headers.get('content-length')) || 0;
+    const hash = createHash('sha512');
+    let received = 0;
+    const counter = new Transform({
+      transform(chunk, _encoding, callback) {
+        watch();
+        hash.update(chunk);
+        received += chunk.length;
+        onBytes(received, total);
+        callback(null, chunk);
+      }
+    });
+    await pipeline(Readable.fromWeb(response.body), counter, createWriteStream(file));
+    return { digest: hash.digest(), size: received };
+  } catch (error) {
+    throw controller.signal.aborted && controller.signal.reason ? controller.signal.reason : error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function untar(file, directory, extra = []) {
+  const child = spawnSync('tar', ['-xzf', file, '-C', directory, '--no-same-owner', ...extra], { encoding: 'utf8' });
+  if (child.status !== 0) throw new Error(`could not unpack ${basename(file)}: ${(child.stderr || '').trim()}`);
+}
+
+// One npm package, checked against the registry's sha512, into directory.
+async function fetchPackage(pkg, directory, onBytes, scratch) {
+  const metadata = await getJSON(`${REGISTRY}/${pkg.name}/${pkg.version}`);
+  const expected = /^sha512-(.+)$/.exec(metadata?.dist?.integrity ?? '')?.[1];
+  if (!metadata?.dist?.tarball || !expected) throw new Error(`${pkg.name} ${pkg.version}: the registry gave no tarball with a sha512 integrity`);
+  const file = join(scratch, `${basename(pkg.into)}.tgz`);
+  const { digest } = await download(metadata.dist.tarball, file, onBytes);
+  if (digest.toString('base64') !== expected) throw new Error(`${pkg.name} ${pkg.version}: the download does not match the registry's integrity hash`);
+  await mkdir(directory, { recursive: true });
+  untar(file, directory, ['--strip-components=1']);
+  await rm(file, { force: true });
+}
+
+// An archive's one program, checked against the image's sha512.
+async function fetchArchive(archive, folder, onBytes, scratch) {
+  if (!archive.url || !/^[0-9a-f]{128}$/.test(archive.sha512 ?? '')) throw new Error('the image names no archive for this platform');
+  const file = join(scratch, 'archive.tgz');
+  const { digest } = await download(archive.url, file, onBytes);
+  if (digest.toString('hex') !== archive.sha512) throw new Error("the download does not match the image's sha512");
+  const unpacked = join(scratch, 'unpacked');
+  await mkdir(unpacked, { recursive: true });
+  untar(file, unpacked);
+  const program = join(unpacked, archive.program);
+  if (!existsSync(program)) throw new Error(`the archive has no ${archive.program}`);
+  await rename(program, join(folder, archive.program));
+  await chmod(join(folder, archive.program), 0o755);
+}
+
+/** Whether an agent's pinned version is installed in the store. */
+function installed(store, manifest, id) {
+  return existsSync(join(store, id, folderOf(manifest, id), 'VERSION'));
+}
+
+// Folders the app downloaded before the image installed agents itself: the
+// same layout without VERSION (Claude Code), or without the SDK's link.
+async function adopt(target, id, version) {
+  if (id !== 'claude') return false;
+  if (!existsSync(join(target, 'sdk/package.json')) || !existsSync(join(target, 'claude'))) return false;
+  await linkRuntimeModules(target);
+  await writeFile(join(target, 'VERSION'), `${version}\n`);
+  return true;
+}
+
+async function install(store, manifest, id, report) {
+  const { name = id, version } = manifest.agents[id];
+  const folder = folderOf(manifest, id);
+  const target = join(store, id, folder);
+  if (existsSync(join(target, 'VERSION'))) {
+    report.done(id, folder, true);
+    return;
+  }
+  report.start(id, name, version);
+  if (await adopt(target, id, version)) {
+    report.done(id, folder, true);
+    return;
+  }
+  const steps = recipe(manifest, id);
+  const temporary = `${target}.${process.pid}.tmp`;
+  // Next to the folder, on the store's own file system: what is unpacked there
+  // is renamed into place, which cannot cross to another (the image's /tmp).
+  const scratch = `${target}.${process.pid}.scratch`;
+  await rm(temporary, { recursive: true, force: true });
+  await mkdir(temporary, { recursive: true });
+  await mkdir(scratch, { recursive: true });
+  try {
+    // Progress over all of an agent's downloads: what came, of what is known so far.
+    const sizes = new Map();
+    const onBytes = (key) => (received, total) => {
+      sizes.set(key, { received, total });
+      let sum = 0;
+      let of = 0;
+      for (const entry of sizes.values()) {
+        sum += entry.received;
+        of += entry.total;
+      }
+      // A lockfile names no sizes: its total is not known until the end.
+      report.progress(id, sum, steps.lockfile ? 0 : Math.max(of, sum));
+    };
+    for (const pkg of steps.packages ?? []) {
+      await fetchPackage(pkg, join(temporary, pkg.into), onBytes(pkg.into), scratch);
+    }
+    if (steps.archive) await fetchArchive(steps.archive, temporary, onBytes('archive'), scratch);
+    if (steps.lockfile) await fetchLocked(steps.lockfile, steps.skip, manifest, temporary, onBytes, scratch);
+    await steps.finish?.(temporary, manifest);
+    await writeFile(join(temporary, 'VERSION'), `${version}\n`);
+    await rm(target, { recursive: true, force: true });
+    await rename(temporary, target);
+    report.done(id, folder, false);
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const [command, ...rest] = process.argv.slice(2);
+  if (!command || command === '--help' || command === '-h' || command === 'help') {
+    process.stdout.write(`${usage}\n`);
+    return command ? 0 : 2;
+  }
+  const manifest = await readManifest();
+  let store = process.env.CODEFLOWER_AGENT_STORE || manifest.store || '/opt/codeflower/agent-store';
+  const ids = [];
+  let json = false;
+  let machine = false;
+  for (let index = 0; index < rest.length; index++) {
+    const arg = rest[index];
+    if (arg === '--json') json = true;
+    else if (arg === '--progress') machine = true;
+    else if (arg === '--store') store = rest[++index] ?? fail('--store needs a folder');
+    else if (arg.startsWith('--store=')) store = arg.slice('--store='.length);
+    else if (arg.startsWith('-')) fail(`unknown option ${arg}\n\n${usage}`);
+    else ids.push(arg);
+  }
+  const known = Object.keys(manifest.agents);
+  if (command === 'list') {
+    const rows = known.map((id) => ({
+      id,
+      name: manifest.agents[id].name ?? id,
+      version: manifest.agents[id].version,
+      folder: folderOf(manifest, id),
+      installed: installed(store, manifest, id)
+    }));
+    if (json) process.stdout.write(`${JSON.stringify(rows)}\n`);
+    else for (const row of rows) process.stdout.write(`${row.id.padEnd(12)} ${row.version.padEnd(14)} ${row.installed ? 'installed' : 'not installed'}\n`);
+    return 0;
+  }
+  if (command !== 'install') fail(`unknown command ${command}\n\n${usage}`);
+  const chosen = ids.includes('all') ? known : ids;
+  if (!chosen.length) fail(`name the agents to install: ${known.join(', ')}, or all`);
+  for (const id of chosen) {
+    if (!known.includes(id)) fail(`unknown agent ${id}: use ${known.join(', ')}`);
+  }
+  try {
+    await mkdir(store, { recursive: true });
+    await stat(store);
+  } catch (error) {
+    fail(`cannot use the agent store ${store}: ${error.message}`);
+  }
+  const report = reporter(machine);
+  let failed = false;
+  for (const id of chosen) {
+    try {
+      await install(store, manifest, id, report);
+    } catch (error) {
+      failed = true;
+      report.error(id, error.code === 'EACCES' || error.code === 'EROFS' ? `the agent store ${store} is read-only here` : error.message);
+    }
+  }
+  return failed ? 1 : 0;
+}
+
+// Output piped into a reader that stops early (`| head`) ends quietly.
+process.stdout.on('error', (error) => {
+  if (error.code === 'EPIPE') process.exit(process.exitCode ?? 0);
+  throw error;
+});
+process.exitCode = await main();

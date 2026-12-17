@@ -1,0 +1,14 @@
+{
+  "name": "codeflower-agent-dsh",
+  "private": true,
+  "description": "DeepSeek Harness as codeflower-agents installs it: this lockfile's packages, each checked against its integrity.",
+  "dependencies": {
+    "@deepseek-ai/dsh": "0.2.2-rc.5"
+  },
+  "overrides": {
+    "@modelcontextprotocol/client": "2.2.0",
+    "fflate": "0.8.3",
+    "zod": "4.6.7"
+  },
+  "license": "MIT"
+}
