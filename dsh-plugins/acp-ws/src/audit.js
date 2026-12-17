@@ -8,6 +8,7 @@
 // tools it called (title, kind and final status, not their input or output, which
 // may hold data or the paper's text), shell commands the user ran, and the files
 // shown. Home folders, tokens and e-mail addresses are redacted.
+import { splitChatMessages } from './chat-messages.js';
 
 const HOME = /\/(?:home|Users)\/[^/\s"'`]+/g;
 const STATE = /\/codeflower-state\/[^\s"'`]*/g;
@@ -31,8 +32,8 @@ export function redact(text) {
   return out.replace(EMAIL, '[e-mail]');
 }
 
-// The note the bridge adds before an orchestrator's message, for the agent alone.
-const HIDDEN = ['codeflower/orchestratorNote'];
+// The notes the bridge adds before an orchestrator's or another chat's message, for the agent alone.
+const HIDDEN = ['codeflower/orchestratorNote', 'codeflower/chatNote'];
 // An orchestrator's message, or its executor's question (orchestrators.js).
 const FROM = 'codeflower/from';
 
@@ -93,16 +94,29 @@ export function auditTranscript(entries) {
     }
     if (entry.kind === 'prompt') {
       flush();
-      const from = Array.isArray(entry.prompt) ? entry.prompt.find((block) => block?._meta?.[FROM])?._meta[FROM] : undefined;
+      // Another chat's messages (peers.js), which may come with the user's own in one prompt.
+      // The bridge's notes that came with it (another chat edited a file) are not the user's.
+      const { messages, notes, rest } = splitChatMessages(entry.prompt);
+      for (const { from, text } of messages) {
+        records.push({ t: entry.t, role: 'peer', from: 'chat', key: from.key, ...(typeof from.title === 'string' ? { title: redact(from.title) } : {}), text: redact(text) });
+      }
+      if ((messages.length || notes.length) && !promptText(rest).trim()) continue;
+      const from = rest.find((block) => block?._meta?.[FROM])?._meta[FROM];
       records.push({
         t: entry.t,
         role: from ? 'peer' : 'user',
         ...(from ? { from: from.kind, ...(typeof from.title === 'string' ? { title: redact(from.title) } : {}) } : {}),
-        text: redact(promptText(entry.prompt))
+        text: redact(promptText(rest))
       });
     } else if (entry.kind === 'sent') {
       flush();
-      records.push({ t: entry.t, role: 'sent', text: redact(entry.text ?? ''), ...(entry.withheld ? { withheld: true } : {}) });
+      records.push({
+        t: entry.t,
+        role: 'sent',
+        ...(entry.what === 'chat' ? { to: entry.to, what: 'chat', ...(typeof entry.title === 'string' ? { title: redact(entry.title) } : {}), ...(entry.outcome ? { outcome: entry.outcome } : {}) } : {}),
+        text: redact(entry.text ?? ''),
+        ...(entry.withheld ? { withheld: true } : {})
+      });
     } else if (entry.kind === 'shell') {
       flush();
       records.push({ t: entry.t, role: 'user-shell', text: redact(entry.command ?? '') });

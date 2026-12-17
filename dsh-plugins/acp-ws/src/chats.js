@@ -14,6 +14,7 @@
 // fork or start chats, which the user allows in the calling chat each time.
 import { randomUUID } from 'node:crypto';
 import { auditTranscript } from './audit.js';
+import { splitChatMessages } from './chat-messages.js';
 import { InvalidRequest } from './agents/support.js';
 import { listSessions, listSubagents, readSessionMeta, readTranscript } from './sessions.js';
 
@@ -34,10 +35,15 @@ const MAX_TITLE_CHARS = 200;
 
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 
-/** A prompt the user typed: not a notice or an action of the bridge's, nor another chat's message. */
+/**
+ * A prompt the user typed: not a notice or an action of the bridge's, nor another chat's message.
+ * Messages of other chats that came with the user's (peers.js) leave it the user's.
+ */
 export function userPrompt(entry) {
   if (entry?.kind !== 'prompt' || !Array.isArray(entry.prompt)) return false;
-  return !entry.prompt.some((block) => block?._meta?.[NOTICE_META] || block?._meta?.[ACTION_META] || block?._meta?.[FROM_META]);
+  const { rest } = splitChatMessages(entry.prompt);
+  if (!rest.length) return false;
+  return !rest.some((block) => block?._meta?.[NOTICE_META] || block?._meta?.[ACTION_META] || block?._meta?.[FROM_META]);
 }
 
 /** The transcript index of the user's message `number` (from 1), or undefined. */
@@ -72,15 +78,24 @@ export function forkCursor(entries, index) {
   return undefined;
 }
 
-/** The text of a prompt, without what the bridge added for the agent only. */
+/** The text of a prompt, without what the bridge added for the agent only, nor other chats' messages. */
 export function promptText(prompt) {
   if (!Array.isArray(prompt)) return '';
-  return prompt
-    .filter((block) => !block?._meta?.[FORK_CONTEXT_META] && !block?._meta?.[ORCHESTRATOR_NOTE_META])
+  return splitChatMessages(prompt)
+    .rest.filter((block) => !block?._meta?.[FORK_CONTEXT_META] && !block?._meta?.[ORCHESTRATOR_NOTE_META])
     .map((block) => (block?.type === 'text' ? (block.text ?? '') : ''))
     .filter(Boolean)
     .join('\n');
 }
+
+// What became of a message to another chat (peers.js send).
+const SENT_OUTCOMES = {
+  steered: 'taken in its turn',
+  woken: 'started a turn',
+  'queued-turn': 'after its turn',
+  held: "with the user's next message there",
+  skipped: 'not sent'
+};
 
 /** Numbers the user's records (`n`, as `fork --before` takes them) and every record (`i`). */
 function numbered(records) {
@@ -96,8 +111,10 @@ export function recordsText(records) {
         case 'user':
           return `[${record.i}] User (message ${record.n}):\n${record.text}`;
         case 'peer':
+          if (record.from === 'chat') return `[${record.i}] Message from the chat ${record.title ? `‘${record.title}’ ` : ''}(${record.key}):\n${record.text}`;
           return `[${record.i}] ${record.from === 'executor' ? 'Executor' : 'Orchestrator'}${record.title ? ` (${record.title})` : ''}:\n${record.text}`;
         case 'sent':
+          if (record.what === 'chat') return `[${record.i}] Sent to the chat ${record.title ? `‘${record.title}’ ` : ''}(${record.to})${record.outcome ? `, ${SENT_OUTCOMES[record.outcome] ?? record.outcome}` : ''}:\n${record.text}`;
           return `[${record.i}] Sent to the orchestrator${record.withheld ? ': withheld by the user' : `:\n${record.text}`}`;
         case 'agent':
           return `[${record.i}] Agent:\n${record.text}`;
@@ -374,7 +391,7 @@ export function createChats({ directory, runtimes, askUser, flush = async () => 
       case 'whoami':
         return caller ? { key: caller.key, agent: caller.agent, ...(caller.parent ? { subagent: caller.sessionId } : {}) } : {};
       default:
-        throw new InvalidRequest('Unknown action: list, read, fork, new or whoami');
+        throw new InvalidRequest('Unknown action: list, read, fork, new, whoami, who or send');
     }
   };
 

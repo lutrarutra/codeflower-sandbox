@@ -29,6 +29,22 @@ new one. The user allows each chat you fork or start, in this chat.
                             MESSAGE (- reads it from stdin) right away
   whoami                    this chat's key
 
+Working side by side with the other chats of this sandbox:
+
+  who                       the other chats that work, wait for the user or
+                            were active in the last 30 minutes: what each runs
+                            now and the files its edit tools wrote (older
+                            chats: list)
+  send KEY MESSAGE | -      a message to the chat KEY, e.g. to ask what it
+                            does in a file you are about to change. One that
+                            works gets it in its turn where its agent can
+                            take it; otherwise the user chooses here: wake
+                            it, give it with the user's next message there,
+                            or skip it (exit status 3). Its reply, if any,
+                            comes as a message. Orchestrated chats cannot be
+                            messaged. For coordinating work, not to hand it
+                            off: start a chat with new for that.
+
 Chats you start run on their own: the user sees them in the chat list. Read
 one later with codeflower-chat read KEY to see how far it got.
 
@@ -90,7 +106,7 @@ function request(body) {
           args: process.argv.slice(2).filter((arg) => /^[A-Za-z0-9._-]{1,100}$/.test(arg) && !arg.startsWith('-')).slice(0, 3),
           agent: process.env.CODEFLOWER_AGENT_NAME,
           // What the agents export to their commands: the chat's session id.
-          sessionId: process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || process.env.ANTIGRAVITY_CONVERSATION_ID || undefined
+          sessionId: process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.COPILOT_AGENT_SESSION_ID || undefined
         })}\n`
       )
     );
@@ -163,6 +179,25 @@ async function main() {
       if (answer.error) fail(answer.error, answer.ok === false ? 3 : 2);
       if (options.json) return console.log(JSON.stringify(answer, null, 2));
       console.log(`Started ${answer.key} (${answer.agent}): ${answer.title}. Read it later with: codeflower-chat read ${answer.key}`);
+      return;
+    }
+    case 'who': {
+      const { options } = parse(rest, []);
+      const answer = await request({ action: 'who' });
+      if (answer.error) fail(answer.error, 2);
+      return console.log(options.json ? JSON.stringify(answer.chats, null, 2) : answer.text);
+    }
+    case 'send': {
+      const { options, words } = parse(rest, []);
+      const key = words.shift();
+      if (!key) fail(`Which chat? codeflower-chat send KEY MESSAGE (codeflower-chat who)\n\n${usage}`, 2);
+      const message = messageOf(words);
+      if (!message?.trim()) fail(`Give the message (or - to read it from stdin)\n\n${usage}`, 2);
+      const answer = await request({ action: 'send', to: key, message });
+      if (answer.error) fail(answer.error, 2);
+      if (options.json) console.log(JSON.stringify(answer, null, 2));
+      else console.log(answer.text);
+      if (answer.outcome === 'skipped') process.exit(3);
       return;
     }
     case 'whoami': {

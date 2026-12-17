@@ -17,6 +17,7 @@ import { spawn } from 'node:child_process';
 import { open, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { InvalidRequest } from './agents.js';
+import { splitChatMessages } from './chat-messages.js';
 
 const LIST_TTL_MS = 10_000;
 const MAX_PATHS = 200_000;
@@ -230,9 +231,12 @@ class ChatText {
   add(entry, index) {
     if (entry?.kind === 'prompt') {
       this.open = null;
-      const text = promptText(entry.prompt);
+      // Another chat's messages (peers.js), which may come with the user's own in one prompt.
+      const { messages, rest } = splitChatMessages(entry.prompt);
+      for (const message of messages) if (message.text.trim()) this.parts.push({ role: 'peer', text: message.text, entry: index });
+      const text = promptText(rest);
       // An orchestrator's message, or its executor's question (orchestrators.js): the other chat's.
-      const from = entry.prompt?.some?.((block) => block?._meta?.[FROM]);
+      const from = rest.some((block) => block?._meta?.[FROM]);
       if (text.trim()) this.parts.push({ role: from ? 'peer' : 'user', text, entry: index });
       return;
     }

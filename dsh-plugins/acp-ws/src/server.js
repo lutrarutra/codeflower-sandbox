@@ -28,6 +28,7 @@ import {
   listSessions,
   listSubagents,
   parentKeyOf,
+  readSessionInfo,
   readSessionMeta,
   readTranscript,
   readTranscriptPage,
@@ -46,6 +47,7 @@ import { createPromptQueue, queuedPromptOf } from './prompt-queue.js';
 import { createJobs, readJobsInfo } from './jobs.js';
 import { createWatches } from './watches.js';
 import { createChats, FORK_CONTEXT_META } from './chats.js';
+import { chatMessagesEnabled, createPeers } from './peers.js';
 import { attachmentBlocks, createUploadRequests } from './upload-requests.js';
 import { ORCHESTRATOR_PROMPT, createOrchestrators, createTurnCollector } from './orchestrators.js';
 import { createRoots, RootsRequestError } from './roots.js';
@@ -716,6 +718,8 @@ export async function startBridge(options) {
   // Orchestrator chats and the chats they direct (orchestrators.js).
   let orchestrators;
   let orchestratorsServer;
+  // What the chats do side by side, their messages and edits (peers.js).
+  let peers;
   // The project's map of ideas (roots.js), once the agents are there.
   let roots;
   const uploads = createUploads({ workspace, fileOptions, maxBytes: uploadMaxBytes, log });
@@ -1836,6 +1840,9 @@ export async function startBridge(options) {
       }
       const prompt = method === 'session/prompt' && typeof sessionId === 'string';
       const send = () => {
+        // Other chats' messages the user queued for this one (peers.js) come with the prompt that goes now.
+        const held = prompt && Array.isArray(params.prompt) ? promptQueue.takeHeld(sessionId) : [];
+        if (held.length) params = request.params = { ...params, prompt: [...held.flatMap((item) => item.prompt), ...params.prompt] };
         // A seeded fork's first prompt brings the earlier chat's history, which windows hide.
         const seed = prompt ? forkSeeds.get(sessionId) : undefined;
         if (seed !== undefined && Array.isArray(params.prompt)) {
@@ -3177,6 +3184,15 @@ export async function startBridge(options) {
       if (sessionId === undefined) return;
       message ??= { jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } };
       host.subagents.observe(sessionId, update);
+      // That it is active, and what its edit tools write, for the other chats
+      // (peers.js); a subagent's is its parent's. A load's replay of the
+      // chat's history is old news.
+      if (peers) {
+        const chatSessionId = host.subagents.parentOf(sessionId) ?? sessionId;
+        if (!host.loading.has(chatSessionId) && !host.loading.has(sessionId)) {
+          peers.observe({ agent: agentName, chatSessionId, sessionId, update, cwd: host.cwds.get(chatSessionId) ?? workspace });
+        }
+      }
       // Recorded from its first state the parent's record takes (a load's replay is not).
       if (update?.sessionUpdate === 'subagent_update' && typeof update.sessionId === 'string') {
         void recorder?.openChild(update.sessionId, sessionId);
@@ -3913,7 +3929,8 @@ export async function startBridge(options) {
         case '_codeflower/queue/sendNow': {
           const { host, sessionId } = queuedChat();
           const item = promptQueue.find(sessionId, params.id);
-          if (!item) {
+          // Another chat's held message goes only with a prompt of the user's.
+          if (!item || item.held) {
             respond({ sent: false });
             break;
           }
@@ -4140,9 +4157,11 @@ export async function startBridge(options) {
       // the chat open gets it, also those that open it later, and the first
       // answer resolves it (undefined when the agent is not running).
       // `meta`: more of the request's `_meta` (e.g. codeflower-upload's dialog).
-      askUser(sessionId, { toolCall, options, meta }) {
+      // `signal`: the question is withdrawn (cancelled) when it aborts, e.g.
+      // when the command that waits for the answer is gone.
+      askUser(sessionId, { toolCall, options, meta, signal }) {
         const host = agentHost;
-        if (!host || closing || !childRunning(host.child)) return Promise.resolve(undefined);
+        if (!host || closing || !childRunning(host.child) || signal?.aborted) return Promise.resolve(undefined);
         return new Promise((answer) => {
           const id = `codeflower-ask-${host.nextRequest++}`;
           const key = requestKey(id);
@@ -4158,6 +4177,7 @@ export async function startBridge(options) {
           for (const target of clients) {
             if (target.sessions.has(sessionId)) deliver(target, key, message);
           }
+          signal?.addEventListener('abort', () => settleWaiting(host, key, { outcome: { outcome: 'cancelled' } }), { once: true });
         });
       },
       // Tells a chat something as its next prompt, once its turn has ended: a notice of the
@@ -4174,6 +4194,52 @@ export async function startBridge(options) {
           log(`Could not tell ${sessionKey(agentName, sessionId)}: ${error.message}`);
           return false;
         }
+        drainQueue(sessionId);
+        return true;
+      },
+      // ---- for other chats (peers.js) ----
+      // Whether a turn runs in the chat, and whether its agent takes a message in it (ACP steering).
+      async chatState(sessionId) {
+        const host = agentHost;
+        if (!host || closing || !childRunning(host.child)) return { running: false, steerable: false, handoff: false };
+        const handoff = host.handoffs.has(sessionId);
+        const running = chatRunning(host, sessionId);
+        const steerable = !handoff && (await host.initialized)?._meta?.steering?.supported === true;
+        return { running, steerable, handoff };
+      },
+      // A message into the chat's running turn: whether it went.
+      async steer(sessionId, prompt) {
+        const host = agentHost;
+        if (!host || closing || !chatRunning(host, sessionId) || host.handoffs.has(sessionId)) return false;
+        if ((await host.initialized)?._meta?.steering?.supported !== true) return false;
+        const steered = await requestAgent(host, STEER_METHOD, {
+          sessionId,
+          prompt,
+          _meta: { steering: { idleBehavior: 'promptRequired' } }
+        }).catch(() => undefined);
+        return steered?.outcome === 'injected' || steered?.outcome === 'startedNewTurn';
+      },
+      // Held until the next prompt reaches the agent; the chat's windows show it waiting.
+      hold(sessionId, item) {
+        try {
+          promptQueue.hold(sessionId, item);
+          return true;
+        } catch (error) {
+          log(`Could not queue a message for ${sessionKey(agentName, sessionId)}: ${error.message}`);
+          return false;
+        }
+      },
+      // A turn on `prompt` now, or once the running one ends: the chat is opened first if need be.
+      async wake(sessionId, prompt, { title, text }) {
+        if (!store) throw new InvalidRequest('This worker keeps no chats');
+        const host = await ensureAgent();
+        await ensureInitialized(host);
+        if (!host.sessions.has(sessionId) && !host.handoffs.has(sessionId)) {
+          const meta = await readSessionMeta(sessionsDirectory, sessionKey(agentName, sessionId));
+          if (!meta) throw new InvalidRequest(`No chat ${sessionKey(agentName, sessionId)}`);
+          await openSession(host, sessionId, meta.cwd ?? workspace);
+        }
+        promptQueue.add(sessionId, { prompt, text, title });
         drainQueue(sessionId);
         return true;
       },
@@ -4923,8 +4989,23 @@ export async function startBridge(options) {
       },
       log
     });
+    // What the chats do side by side: codeflower-chat who and send, and notes
+    // when two edit the same file (peers.js); off in the app's config.
+    peers = createPeers({
+      enabled: chatMessagesEnabled(workerEnvironment),
+      runtimes,
+      activity,
+      unscope,
+      info: (key) => readSessionInfo(sessionsDirectory, key),
+      keyOf: (agent, sessionId) => sessionKey(agent, sessionId),
+      workspace,
+      log
+    });
     try {
-      chatsServer = await startShowServer(chatsSocket, (request) => chats.handle(callingChat(request, 'codeflower-chat'), request));
+      chatsServer = await startShowServer(chatsSocket, (request, { signal }) => {
+        const caller = callingChat(request, 'codeflower-chat');
+        return request?.action === 'who' || request?.action === 'send' ? peers.handle(caller, request, { signal }) : chats.handle(caller, request);
+      });
     } catch (error) {
       log(`codeflower-chat is unavailable: ${error.message}`);
     }
@@ -4942,6 +5023,8 @@ export async function startBridge(options) {
       folders: async () => searchFolders(workspace, (await describe())?.mounts ?? []),
       workspace,
       executorText,
+      // Its other_chats tool: what the other chats do, read-only (peers.js).
+      otherChats: (key, executor) => (peers ? peers.forOrchestrator(key, executor) : Promise.resolve('Other chats are not known in this sandbox.')),
       ...(orchestratorRootsCommand ? { rootsCommand: orchestratorRootsCommand } : {}),
       rootsEnvironment: { CODEFLOWER_SHOW_SOCKET: showSocket, ...(workerEnvironment.CODEFLOWER_ROOTS_DIR ? { CODEFLOWER_ROOTS_DIR: workerEnvironment.CODEFLOWER_ROOTS_DIR } : {}) },
       changed: (list) => {

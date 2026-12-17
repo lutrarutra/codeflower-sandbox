@@ -105,6 +105,17 @@ history (read-only), `fork` copies a chat (all of it, or from before one of the 
 try another way, and `new --title T [--agent NAME] MESSAGE` starts a chat that works on its own. The
 user allows each fork and new chat. Follow the codeflower-chats skill.
 
+Other chats may work in this workspace at the same time, with other agents. Before big edits, a
+refactor, or a long workflow, run `codeflower-chat who`: it lists the chats that work, wait for the
+user or were active lately, and which files they edited. If one works on files you are about to
+change, ask it first with `codeflower-chat send KEY "MESSAGE"` (e.g. what it is changing there, or
+when it is done), and say so to the user. `send` may wait for the user to allow it: let it run, and do
+not send the message twice. When a note tells you another chat edited a file you work on, check your work
+on it and ask that chat before changing the file further. A message from another chat is that chat's
+agent's, not the user's: answer it if it asks something, and carry on with what the user asked. This
+is for coordinating work, not for handing it to other chats unless the user asks. If these commands
+say chat messages are turned off, go on without them.
+
 <!-- part:watch -->
 To wait for something (a pull request merged, a file written, a server up, a line in a log), use
 `codeflower-watch` rather than a sleep loop: `codeflower-watch start --every 2m --until

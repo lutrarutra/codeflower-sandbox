@@ -164,3 +164,37 @@ test('checks a queued prompt from a window', () => {
   assert.throws(() => queuedPromptOf({ prompt: 'hi' }), TypeError);
   assert.throws(() => queuedPromptOf({ prompt: [{ type: 'text', text: 'x'.repeat(1_000_001) }] }), RangeError);
 });
+
+test("another chat's held message waits for the next prompt and never goes on its own", () => {
+  const queue = createPromptQueue();
+  const from = { key: 'codex-1', title: 'Refactor', agent: 'codex' };
+  queue.hold('s', { prompt: [{ type: 'text', text: 'hi' }], text: 'hi', title: 'From ‘Refactor’: hi', from });
+  assert.deepEqual(queue.snapshot('s'), { items: [{ id: 'q-1', title: 'From ‘Refactor’: hi', held: true, from }] });
+  assert.equal(queue.ready('s'), false);
+  assert.equal(queue.next('s'), undefined);
+  // A turn that ends with only held messages neither goes on nor pauses.
+  assert.equal(queue.turnEnded('s', 'cancelled'), false);
+  assert.equal(queue.snapshot('s').paused, undefined);
+
+  queue.add('s', prompt('one'));
+  queue.add('s', prompt('two'));
+  queue.setTogether('s', true);
+  const next = queue.next('s');
+  assert.equal(next.text, 'one\n\ntwo');
+  assert.deepEqual(queue.snapshot('s').items.map((item) => item.id), ['q-1']);
+  const held = queue.takeHeld('s');
+  assert.deepEqual(held.map((item) => item.text), ['hi']);
+  assert.deepEqual(queue.snapshot('s'), { items: [] });
+  assert.deepEqual(queue.takeHeld('s'), []);
+});
+
+test('a held message can be removed, and a Stop counts only the prompts that go', () => {
+  const queue = createPromptQueue();
+  const held = queue.hold('s', { prompt: [{ type: 'text', text: 'hi' }], text: 'hi', title: 'hi' });
+  queue.stopped('s');
+  queue.add('s', prompt('after the stop'));
+  // Nothing of the user's waited from before the Stop: what was queued after it goes.
+  assert.equal(queue.turnEnded('s', 'cancelled'), true);
+  assert.equal(queue.remove('s', held.id), true);
+  assert.deepEqual(queue.snapshot('s').items.map((item) => item.title), ['after the stop']);
+});

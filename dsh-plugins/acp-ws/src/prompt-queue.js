@@ -14,6 +14,10 @@
 // Stop (`stopped`) that left nothing waiting from before it: what was queued
 // while the stopped turn wound down was sent after the Stop, to go.
 //
+// Another chat's message the user chose to queue (peers.js) is `held`: it
+// never goes on its own, but with the next prompt that reaches the agent
+// (`takeHeld`), and windows show it until then.
+//
 // It lives in the bridge's memory: windows come and go and the agent may
 // restart, but a new bridge starts with an empty queue.
 
@@ -34,6 +38,8 @@ export function createPromptQueue({ onChange = () => {} } = {}) {
     }
     return state;
   };
+  // The prompts that go on their own, without the held ones.
+  const live = (state) => state.items.filter((item) => !item.held);
   // Forgets a chat with nothing left to tell.
   const settle = (sessionId) => {
     const state = chats.get(sessionId);
@@ -69,9 +75,32 @@ export function createPromptQueue({ onChange = () => {} } = {}) {
         ...(action ? { action } : {})
       };
       state.items.push(item);
-      if (state.items.length === 2) state.together = false;
+      if (live(state).length === 2) state.together = false;
       changed(sessionId);
       return item;
+    },
+
+    /**
+     * Holds another chat's message (`from`: its key, title and agent) for the
+     * next prompt that reaches the agent; it does not go on its own.
+     */
+    hold(sessionId, { prompt, text, title, from }) {
+      const state = chat(sessionId);
+      if (state.items.length >= MAX_QUEUED) throw new RangeError(`At most ${MAX_QUEUED} prompts wait in a chat`);
+      const item = { id: `q-${nextId++}`, prompt, text, title, held: true, ...(from ? { from } : {}) };
+      state.items.push(item);
+      changed(sessionId);
+      return item;
+    },
+
+    /** Takes the held messages off the queue, oldest first, for the prompt that goes now. */
+    takeHeld(sessionId) {
+      const state = chats.get(sessionId);
+      const held = state?.items.filter((item) => item.held) ?? [];
+      if (!held.length) return [];
+      state.items = live(state);
+      changed(sessionId);
+      return held;
     },
 
     /** All the waiting prompts in the next turn, as one (`true`), or one per turn. */
@@ -144,13 +173,13 @@ export function createPromptQueue({ onChange = () => {} } = {}) {
      */
     stopped(sessionId) {
       const state = chats.get(sessionId);
-      if (state) state.stoppedWith = new Set(state.items.map((item) => item.id));
+      if (state) state.stoppedWith = new Set(live(state).map((item) => item.id));
       else chat(sessionId).stoppedWith = new Set();
     },
 
     pause(sessionId, stopReason) {
       const state = chats.get(sessionId);
-      if (!state?.items.length) return;
+      if (!state || !live(state).length) return;
       state.paused = { stopReason: stopReason ?? null };
       state.resumeAfterCancel = false;
       changed(sessionId);
@@ -163,16 +192,21 @@ export function createPromptQueue({ onChange = () => {} } = {}) {
       changed(sessionId);
     },
 
-    /** Whether a prompt waits to go. */
+    /** Whether a prompt waits to go (a held one does not go on its own). */
     ready(sessionId) {
       const state = chats.get(sessionId);
-      return Boolean(state?.items.length) && !state.paused;
+      return Boolean(state && live(state).length) && !state.paused;
     },
 
     /** The next prompt, off the queue: with `together`, all of them as one. */
     next(sessionId) {
       const state = chats.get(sessionId);
-      const item = state?.together && state.items.length > 1 ? combined(state.items.splice(0)) : state?.items.shift();
+      if (!state) return undefined;
+      const going = live(state);
+      if (!going.length) return undefined;
+      const taken = state.together && going.length > 1 ? going : [going[0]];
+      state.items = state.items.filter((item) => !taken.includes(item));
+      const item = taken.length > 1 ? combined(taken) : taken[0];
       // It goes now: a cancel asked for it has nothing left to wait for.
       if (item) state.resumeAfterCancel = false;
       if (item) changed(sessionId);
@@ -187,9 +221,9 @@ export function createPromptQueue({ onChange = () => {} } = {}) {
       const stoppedWith = state.stoppedWith;
       state.stoppedWith = null;
       const asked =
-        state.resumeAfterCancel || (stoppedWith !== null && !state.items.some((item) => stoppedWith.has(item.id)));
+        state.resumeAfterCancel || (stoppedWith !== null && !live(state).some((item) => stoppedWith.has(item.id)));
       state.resumeAfterCancel = false;
-      if (!state.items.length) {
+      if (!live(state).length) {
         settle(sessionId);
         return false;
       }
@@ -204,11 +238,12 @@ export function createPromptQueue({ onChange = () => {} } = {}) {
     snapshot(sessionId) {
       const state = chats.get(sessionId);
       return {
-        items: (state?.items ?? []).map(({ id, title, editable, action }) => ({
+        items: (state?.items ?? []).map(({ id, title, editable, action, held, from }) => ({
           id,
           title,
           ...(editable ? { editable } : {}),
-          ...(action ? { action } : {})
+          ...(action ? { action } : {}),
+          ...(held ? { held, ...(from ? { from } : {}) } : {})
         })),
         ...(state?.paused ? { paused: state.paused } : {}),
         ...(state?.together ? { together: true } : {})

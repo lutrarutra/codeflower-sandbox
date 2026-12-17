@@ -115,15 +115,20 @@ const DRIFT_COMMANDS = 8;
 const DRIFT_SCRIPTS = 2;
 
 // The paths an edit tool wrote: its input's path fields, else its locations.
-const writtenPaths = (tool) => {
+export const writtenPaths = (tool) => {
   const input = tool.rawInput && typeof tool.rawInput === 'object' ? tool.rawInput : {};
   const named = ['file_path', 'filePath', 'notebook_path', 'path'].map((field) => input[field]).filter((value) => typeof value === 'string' && value);
   // Codex's patches name their files as the keys of `changes`.
   if (input.changes && typeof input.changes === 'object' && !Array.isArray(input.changes)) named.push(...Object.keys(input.changes));
+  // A patch as text (Copilot's apply_patch: the input itself, or a field of it) names them in its headers.
+  for (const patch of [tool.rawInput, input.patch, input.input]) {
+    if (typeof patch !== 'string') continue;
+    for (const [, path] of patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$/gm)) named.push(path);
+  }
   const located = (tool.locations ?? []).map((location) => location?.path).filter((path) => typeof path === 'string' && path);
   return [...new Set(named.length ? named : located)];
 };
-const isEdit = (tool) => tool.kind === 'edit' || (tool.rawInput && typeof tool.rawInput === 'object' && ['content', 'new_string', 'new_source', 'changes'].some((field) => field in tool.rawInput));
+export const isEdit = (tool) => tool.kind === 'edit' || (tool.rawInput && typeof tool.rawInput === 'object' && ['content', 'new_string', 'new_source', 'changes'].some((field) => field in tool.rawInput));
 const isCommand = (tool) => tool.kind === 'execute' || typeof tool.rawInput?.command === 'string' || Array.isArray(tool.rawInput?.command) || typeof tool.rawInput?.cmd === 'string';
 
 // A command's exit status from its tool call's output fields: numbers and
@@ -373,6 +378,8 @@ export function createOrchestrators({
   // The workspace, and the executor's instructions (templates/EXECUTOR.md, its includes resolved).
   workspace = '/codeflower-state/workspace',
   executorText,
+  // The sandbox's other chats and what they do, besides the orchestrator `key` and its executor (peers.js forOrchestrator).
+  otherChats = async () => 'Other chats are not known in this sandbox.',
   changed = () => {},
   sessionsChanged = () => {},
   log = () => {}
@@ -1115,6 +1122,9 @@ export function createOrchestrators({
       }
       case 'report_guide':
         return { text: await readFile(reportGuide, 'utf8').catch(() => 'The storyteller skill is not in this image.') };
+      // The sandbox's other chats: whether they work, and on what files; read-only, they cannot be messaged from here.
+      case 'other_chats':
+        return { text: await otherChats(link.key, link.executor) };
       // A script the executor wrote in one of this orchestrator's steps, without a notebook's outputs.
       case 'read_code': {
         if (!link.access.code) throw new InvalidRequest('The user does not let you read the executor\'s code.');

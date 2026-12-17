@@ -307,7 +307,7 @@ test('the orchestrator asks its executor and gets its reply and commands; the ex
   const init = await mcp.request('initialize', { protocolVersion: '2025-06-18' });
   assert.equal(init.result.serverInfo.name, 'codeflower-executor');
   const names = (await mcp.request('tools/list')).result.tools.map((tool) => tool.name);
-  assert.deepEqual(names, ['ask', 'answer', 'wait', 'read_code', 'roots', 'write_draft', 'report_guide', 'list_directory', 'environment', 'list_files', 'view_figure', 'read_report']);
+  assert.deepEqual(names, ['ask', 'answer', 'wait', 'read_code', 'roots', 'write_draft', 'report_guide', 'list_directory', 'environment', 'other_chats', 'list_files', 'view_figure', 'read_report']);
 
   const result = await mcp.tool('ask', { message: 'run failing command' });
   assert.equal(result.isError, undefined);

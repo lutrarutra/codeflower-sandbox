@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { addCost, addTokens } from './usage.js';
+import { asideNotice, chatFrom, chatNote } from './chat-messages.js';
 
 // Session directories live in the project state, so the VS Code extension can
 // list, rename, and delete them without a running worker. Each file has one
@@ -64,7 +65,12 @@ function promptTitle(prompt) {
         block?.type === 'text' &&
         typeof block.text === 'string' &&
         !block._meta?.['codeflower/shellContext'] &&
-        !block._meta?.['codeflower/steerNote']
+        !block._meta?.['codeflower/steerNote'] &&
+        // Another chat's message (peers.js), the note before it, and the bridge's note that
+        // came with the user's message: not the user's words.
+        !chatNote(block) &&
+        !chatFrom(block) &&
+        !asideNotice(block)
     )
     .map((block) => block.text)
     .join(' ')
@@ -481,6 +487,25 @@ export async function listSubagents(directory, parentKey) {
 /** A recorded chat's meta.json, or undefined. */
 export async function readSessionMeta(directory, key) {
   return readJson(join(sessionDirectory(directory, key), 'meta.json')).catch(() => undefined);
+}
+
+/**
+ * What other chats are told of a recorded chat: its agent (`harness`), title,
+ * role (`orchestrator`, `executor`, or undefined) and, for a subagent's, its
+ * parent's key; undefined when there is no such chat.
+ */
+export async function readSessionInfo(directory, key) {
+  const root = sessionDirectory(directory, key);
+  const meta = await readJson(join(root, 'meta.json')).catch(() => undefined);
+  if (!meta || typeof meta.harness !== 'string') return undefined;
+  const title = await readJson(join(root, 'title.json')).catch(() => undefined);
+  return {
+    key,
+    harness: meta.harness,
+    title: (typeof title?.title === 'string' && title.title) || meta.autoTitle || 'Untitled session',
+    ...(meta.role === 'orchestrator' || meta.role === 'executor' ? { role: meta.role } : {}),
+    ...(typeof meta.parentKey === 'string' ? { parentKey: meta.parentKey } : {})
+  };
 }
 
 /** The parent's key of a recorded subagent's chat, or undefined for a chat of its own. */

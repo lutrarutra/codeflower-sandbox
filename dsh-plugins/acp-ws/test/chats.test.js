@@ -278,3 +278,86 @@ test('agents list and read chats, and fork or start them once the user allows it
   assert.match((await chat('claude', undefined, ['new', '--title', 'x', 'y'])).stderr, /No agent|Cannot tell which chat/);
   assert.match(await readFile(join(sessionsDirectory, newKey, 'title.json'), 'utf8'), /"Review"/);
 });
+
+test("a prompt with another chat's held message is still the user's, numbered as such, and its draft is the user's words", () => {
+  const note = { type: 'text', text: 'Another chat sent this', _meta: { 'codeflower/chatNote': true } };
+  const message = { type: 'text', text: 'Done with x.py', _meta: { 'codeflower/from': { kind: 'chat', key: 'codex-b', title: 'Refactor', held: true } } };
+  const woken = { kind: 'prompt', prompt: [note, { ...message, _meta: { 'codeflower/from': { kind: 'chat', key: 'codex-b' } } }] };
+  const withUser = { kind: 'prompt', prompt: [note, message, { type: 'text', text: 'Now plot it' }] };
+  assert.equal(userPrompt(woken), false);
+  assert.equal(userPrompt(withUser), true);
+  assert.equal(promptIndex([woken, withUser], 1), 1);
+  assert.equal(promptText(withUser.prompt), 'Now plot it');
+  const seed = forkSeed([woken, withUser], { key: 'claude-a', title: 'Plots' });
+  assert.match(seed, /Message from the chat ‘Refactor’ \(codex-b\):\nDone with x\.py/);
+  assert.match(seed, /User \(message 1\):\nNow plot it/);
+  // So is one the bridge's note that another chat edited a file came with; a note steered into a turn is not.
+  const edited = (how) => ({ type: 'text', text: 'Another chat edited notes.md', _meta: { 'codeflower/notice': { title: 'Another chat edited this file', summary: 'notes.md', [how]: true } } });
+  const noted = { kind: 'prompt', prompt: [edited('held'), { type: 'text', text: 'Who else works here?' }] };
+  assert.equal(userPrompt(noted), true);
+  assert.equal(promptText(noted.prompt), 'Who else works here?');
+  assert.equal(userPrompt({ kind: 'prompt', prompt: [edited('steered')] }), false);
+});
+
+test('chats message each other through the bridge, and hear when they edit the same file', async (t) => {
+  const { open, chat, say } = await start(t);
+  const claude = await open('claude');
+  const codex = await open('codex');
+  await call(claude, 'initialize', { protocolVersion: 1 });
+  await call(codex, 'initialize', { protocolVersion: 1 });
+  const a = (await call(claude, 'session/new', { cwd: '/tmp', mcpServers: [] })).result.sessionId;
+  const b = (await call(codex, 'session/new', { cwd: '/tmp', mcpServers: [] })).result.sessionId;
+  await say(claude, a, 'make the plots');
+  await say(codex, b, 'refactor');
+  const aKey = sessionKey('claude', a);
+  const bKey = sessionKey('codex', b);
+  const prompts = async (socket, key) => (await transcript(socket, key)).filter((entry) => entry.kind === 'prompt');
+
+  // Working, where its agent takes messages: into its turn, without asking.
+  const long = call(codex, 'session/prompt', { sessionId: b, prompt: [{ type: 'text', text: 'long task' }] });
+  await receive(codex, (message) => message.method === '_codeflower/prompted' && message.params.sessionId === b && message.params.prompt[0].text === 'long task');
+  const steered = await chat('claude', a, ['send', bKey, 'Are you editing x.py?']);
+  assert.equal(steered.code, 0, steered.stderr);
+  assert.match(steered.stdout, /got it in the turn it works on/);
+  const inTurn = (await prompts(codex, bKey)).at(-1).prompt;
+  assert.equal(inTurn[1].text, 'Are you editing x.py?');
+  assert.deepEqual(inTurn[1]._meta['codeflower/from'], { kind: 'chat', key: aKey, title: 'make the plots', agent: 'claude', steered: true });
+  const sent = (await transcript(claude, aKey)).find((entry) => entry.kind === 'sent');
+  assert.deepEqual({ ...sent, t: undefined }, { t: undefined, kind: 'sent', to: bKey, what: 'chat', title: 'refactor', agent: 'codex', outcome: 'steered', text: 'Are you editing x.py?' });
+  codex.send(JSON.stringify({ jsonrpc: '2.0', id: 9901, method: 'fake/finish', params: { sessionId: b } }));
+  await long;
+
+  // Idle: the sender's user chooses. Queued, it comes with the next prompt there.
+  const queued = chat('claude', a, ['send', bKey, 'Done with x.py']);
+  const asked = await receive(claude, (message) => message.method === 'session/request_permission');
+  assert.equal(asked.params.toolCall.title, 'Message the chat ‘refactor’');
+  assert.deepEqual(asked.params.options.map((option) => option.optionId), ['wake', 'queue', 'skip']);
+  claude.send(JSON.stringify({ jsonrpc: '2.0', id: asked.id, result: { outcome: { outcome: 'selected', optionId: 'queue' } } }));
+  assert.match((await queued).stdout, /Queued: ‘refactor’ gets it with the user's next message there/);
+  const held = await receive(codex, (message) => message.method === '_codeflower/queue' && message.params.items?.some((item) => item.held));
+  assert.deepEqual(held.params.items[0].from, { key: aKey, title: 'make the plots', agent: 'claude' });
+  await say(codex, b, 'now the tests');
+  const withUser = (await prompts(codex, bKey)).at(-1).prompt;
+  assert.deepEqual(withUser.map((block) => block.text).slice(1), ['Done with x.py', 'now the tests']);
+  assert.equal(withUser[1]._meta['codeflower/from'].held, true);
+
+  // Skipped: nothing goes, exit status 3.
+  const skipped = chat('claude', a, ['send', bKey, 'never mind']);
+  const third = await receive(claude, (message) => message.method === 'session/request_permission');
+  claude.send(JSON.stringify({ jsonrpc: '2.0', id: third.id, result: { outcome: { outcome: 'selected', optionId: 'skip' } } }));
+  assert.equal((await skipped).code, 3);
+
+  // Two chats edit one file: with no turn running, the one that wrote it last hears with its next prompt.
+  const edit = (socket, sessionId, id, path) =>
+    call(socket, 'fake/update', {
+      sessionId,
+      update: { sessionUpdate: 'tool_call', toolCallId: id, title: `Edit ${path}`, kind: 'edit', status: 'completed', rawInput: { file_path: path, old_string: 'a', new_string: 'b' } }
+    });
+  await edit(codex, b, 'e1', '/tmp/x.py');
+  await edit(claude, a, 'e2', '/tmp/x.py');
+  const note = await receive(claude, (message) => message.method === '_codeflower/queue' && message.params.items?.some((item) => item.held));
+  assert.match(note.params.items[0].title, /^Another chat edited this file: \/tmp\/x\.py/);
+  const who = await chat('claude', a, ['who']);
+  assert.equal(who.code, 0, who.stderr);
+  assert.match(who.stdout, new RegExp(`‘refactor’ \\(${bKey}, Codex\\): idle \\(last active just now\\)\\n  edited: /tmp/x\\.py \\(just now\\)`));
+});

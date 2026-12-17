@@ -90,6 +90,12 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {} }
   },
   {
+    name: 'other_chats',
+    description:
+      "The sandbox's other chats besides you and your executor: whether they work or wait for the user, the tool each runs now, and the files their edit tools wrote in the last 30 minutes. Read-only: you cannot message them. Call it before you direct big edits or a long workflow.",
+    inputSchema: { type: 'object', properties: {} }
+  },
+  {
     name: 'list_files',
     description: "Lists the executor's figures and reports you may see, as the user allows.",
     inputSchema: { type: 'object', properties: {} }

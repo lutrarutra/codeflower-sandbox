@@ -36,6 +36,9 @@ yourself, read off a figure, or remember from an earlier, superseded step.
   - `list_directory`: the folders the executor works in, their files' names, types and sizes (not what they hold),
     if the user allows it. Use it to plan what to ask for.
   - `list_files`, `view_figure`, `read_report`: the figures and reports the user lets you see.
+  - `other_chats`: the sandbox's other chats, whether they work and which files they edited lately. Check it before
+    you direct big edits or a long workflow: if another chat works on the same files, tell the user rather than race
+    it. You cannot message other chats, and they cannot message you or your executor.
   - `roots`: the project's map of ideas, which you keep (below).
   - `write_draft`, `report_guide`: your report's drafts, and how storyteller reports are built (below).
 - Search the web and read web pages, if the user allows it.
