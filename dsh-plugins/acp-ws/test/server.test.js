@@ -2194,6 +2194,48 @@ test('reports ended turns with their stop reason for a minute', async (t) => {
   await closeSocket(socket);
 });
 
+test('ends a turn the agent does not end after Stop, and takes prompts again', async (t) => {
+  const { bridge } = await startTestBridge(t, { stopDeadlineMs: 100 });
+  const socket = await openSocket(bridge.address);
+  await initialize(socket);
+  const sessionId = (await call(socket, 'session/new', { cwd: '/workspace', mcpServers: [] })).result.sessionId;
+  const key = sessionKey('claude', sessionId);
+  const hung = call(socket, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'ignore stop' }] });
+  await receive(socket, (message) => message.method === '_codeflower/activity' && message.params.working === 1);
+  send(socket, { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
+  assert.equal((await hung).result.stopReason, 'cancelled');
+  await receive(socket, (message) => message.method === '_codeflower/activity' && message.params.working === 0);
+  const entries = (await call(socket, '_codeflower/sessions/transcript', { key })).result.entries;
+  assert.deepEqual(entries.at(-1), { ...entries.at(-1), kind: 'turn_end', stopReason: 'cancelled' });
+  const next = await call(socket, 'session/prompt', { sessionId, prompt: [{ type: 'text', text: 'hello' }] });
+  assert.equal(next.result.stopReason, 'end_turn');
+  await closeSocket(socket);
+});
+
+test('ends a turn the agent started by itself and does not end after Stop', async (t) => {
+  const { bridge } = await startTestBridge(t, { stopDeadlineMs: 100 });
+  const socket = await openSocket(bridge.address);
+  await initialize(socket);
+  const sessionId = (await call(socket, 'session/new', { cwd: '/workspace', mcpServers: [] })).result.sessionId;
+  const key = sessionKey('claude', sessionId);
+  await call(socket, 'fake/update', {
+    sessionId,
+    update: { sessionUpdate: 'async_task_spawned', asyncTaskId: 'turn-1', name: 'Claude is working', taskType: 'turn' }
+  });
+  await receive(socket, (message) => message.method === '_codeflower/activity' && message.params.working === 1);
+  send(socket, { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
+  await receive(socket, (message) => message.method === '_codeflower/activity' && message.params.working === 0);
+  const { ended } = (await status(bridge.address)).body;
+  assert.deepEqual(
+    ended.map(({ key, stopReason }) => ({ key, stopReason })),
+    [{ key, stopReason: 'cancelled' }]
+  );
+  // The agent's late end of it changes nothing.
+  await call(socket, 'fake/update', { sessionId, update: { sessionUpdate: 'async_task_state_update', asyncTaskId: 'turn-1', state: 'completed' } });
+  assert.equal((await status(bridge.address)).body.ended.length, 1);
+  await closeSocket(socket);
+});
+
 test('forgets ended turns after a minute, keeping their count', () => {
   let clock = 0;
   const activity = createActivity(undefined, () => clock);

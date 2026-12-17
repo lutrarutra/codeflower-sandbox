@@ -84,6 +84,9 @@ const SETTING_METHODS = new Set(['session/set_config_option', 'session/set_mode'
 const WRAP_UP_LEAD_MS = 15 * 60_000;
 // How long a cancelled turn may take to end before the wrap-up gives up on it.
 const WRAP_UP_CANCEL_MS = 30_000;
+// How long a turn may take to end after a Stop before the bridge ends it itself
+// (less than WRAP_UP_CANCEL_MS, so a wrap-up goes on after it).
+const STOP_DEADLINE_MS = 15_000;
 // How often a run's prompt, waiting for the agent's sign-in, checks for it.
 const SIGN_IN_POLL_MS = 2000;
 // setTimeout waits at most about 24 days; longer waits are made of several.
@@ -589,6 +592,7 @@ export async function startBridge(options) {
     actions = [],
     wrapUpTemplate,
     wrapUpLeadMs = WRAP_UP_LEAD_MS,
+    stopDeadlineMs = STOP_DEADLINE_MS,
     signInPollMs = SIGN_IN_POLL_MS,
     // What chats are told when the client that started the sandbox quits
     // ({{minutes}}: at most how long it waits for them).
@@ -1951,6 +1955,7 @@ export async function startBridge(options) {
     const cancelChat = (host, sessionId) => {
       dropPrompts(host, sessionId);
       writeToAgent(host, { jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
+      stopDeadline(host, sessionId);
       for (const [key, { message, sessionId: owner, answer }] of host.waiting) {
         if (owner !== sessionId && !host.subagents.ancestors(owner).includes(sessionId)) continue;
         const result = message.method === 'session/request_permission' ? { outcome: { outcome: 'cancelled' } } : { action: 'cancel' };
@@ -1958,6 +1963,35 @@ export async function startBridge(options) {
         if (answer) recorder?.fromClient({ jsonrpc: '2.0', id: message.id, result });
         else writeToAgent(host, { jsonrpc: '2.0', id: message.id, result });
       }
+    };
+
+    // Stop ends the turn even when the agent does not: a turn of the chat that
+    // the agent has not ended `stopDeadlineMs` after the cancel, as when it lost
+    // track of it (Claude Code's adapter, which then ignores the cancel), ends
+    // here as cancelled: its prompt answered, the turn the agent started by
+    // itself closed. The chat takes prompts again; a late answer is dropped.
+    const stopDeadline = (host, sessionId) => {
+      const prompts = [...host.requests.values()].filter(
+        (request) => request.method === 'session/prompt' && request.params?.sessionId === sessionId
+      );
+      const turns = [...host.autonomousTurns].filter(([, owner]) => owner === sessionId).map(([key]) => key);
+      if (!prompts.length && !turns.length) return;
+      setTimeout(() => {
+        if (closing || agentHost !== host) return;
+        const hung = prompts.filter((request) => host.requests.get(request.key) === request);
+        const hungTurns = turns.filter((key) => host.autonomousTurns.get(key) === sessionId);
+        if (!hung.length && !hungTurns.length) return;
+        const what = [
+          ...(hung.length ? [`${hung.length} prompt${hung.length > 1 ? 's' : ''}`] : []),
+          ...(hungTurns.length ? [`${hungTurns.length} turn${hungTurns.length > 1 ? 's' : ''} it started by itself`] : [])
+        ].join(' and ');
+        log(
+          `${agent.label ?? agentName} did not end the turn of ${sessionKey(agentName, sessionId)} ` +
+            `${Math.round(stopDeadlineMs / 1000)} s after Stop (${what}); the bridge ended it`
+        );
+        for (const key of hungTurns) endAutonomousTurn(host, key, 'cancelled');
+        for (const request of hung) fromAgent(host, '', { jsonrpc: '2.0', id: request.bridgeId, result: { stopReason: 'cancelled' } });
+      }, stopDeadlineMs).unref?.();
     };
 
     // The chat's next queued prompt goes, if nothing runs in it: as a prompt
@@ -3365,10 +3399,13 @@ export async function startBridge(options) {
         sessionInfo.turn(sessionId, true);
         return;
       }
+      endAutonomousTurn(host, key, turn.stopReason ?? 'end_turn');
+    };
+    // Its end, or the bridge's after a Stop the agent did not follow (stopDeadline).
+    const endAutonomousTurn = (host, key, stopReason) => {
       const owner = host.autonomousTurns.get(key);
       if (owner === undefined) return;
       host.autonomousTurns.delete(key);
-      const stopReason = turn.stopReason ?? 'end_turn';
       activity.turnEnded(key, stopReason);
       if (!activity.busy(owner)) sessionInfo.turn(owner, false);
       recorder?.record(owner, { kind: 'turn_end', stopReason });
@@ -3510,6 +3547,9 @@ export async function startBridge(options) {
           dropPrompts(host, message.params.sessionId);
         }
         writeToAgent(host, message, self.webSocket);
+        if (message.method === 'session/cancel' && typeof message.params?.sessionId === 'string') {
+          stopDeadline(host, message.params.sessionId);
+        }
         return;
       }
 

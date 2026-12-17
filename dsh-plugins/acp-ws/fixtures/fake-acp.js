@@ -385,6 +385,8 @@ input.on('line', async (line) => {
         pendingPrompt = message.id;
         break;
       }
+      // A turn the agent lost track of: neither an answer nor a cancel ends it.
+      if (text === 'ignore stop') break;
       // A task that says `hang through wrap-up`: every later turn waits too, until it is cancelled.
       if (tasks.get(message.params?.sessionId)?.task?.includes('hang through wrap-up')) {
         pendingPrompt = message.id;
