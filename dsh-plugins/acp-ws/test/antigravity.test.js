@@ -24,9 +24,9 @@ async function setup(t, { launch, environment = {} } = {}) {
   return { antigravity, home };
 }
 
-async function signIn(home, token = '{"token":"t"}') {
+async function signIn(home, token = '{"token":"t"}', file = 'antigravity-oauth-token') {
   await mkdir(join(home, 'antigravity-cli'), { recursive: true });
-  await writeFile(join(home, 'antigravity-cli', 'antigravity-oauth-token'), token);
+  await writeFile(join(home, 'antigravity-cli', file), token);
 }
 
 const authState = async (home) => JSON.parse(await readFile(join(home, 'antigravity-cli/cache/acp-auth-state.json'), 'utf8'));
@@ -78,6 +78,14 @@ test('is signed in with a Google sign-in, unless a failed refresh emptied the to
   assert.equal(await antigravity.signedIn(), false);
   await signIn(home);
   assert.equal(await antigravity.signedIn(), true);
+
+  // 1.5.31 keeps it in a file of another name.
+  const unified = await setup(t);
+  await signIn(unified.home, '{"token":null,"unified":true}', 'antigravity-oauth-token-unified');
+  assert.equal(await unified.antigravity.signedIn(), false);
+  await signIn(unified.home, '{"token":{"access_token":"a"},"auth_method":"oauth","unified":true}', 'antigravity-oauth-token-unified');
+  assert.equal(await unified.antigravity.signedIn(), true);
+  assert.equal(await unified.antigravity.authKind(), 'subscription');
   assert.equal(await antigravity.authKind(), 'subscription');
 });
 

@@ -8,8 +8,10 @@ import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { exists, InvalidRequest, newestFile, readJson, readText, telemetryAllowed, writePrivate, writeShellWrapper } from '../support.js';
 
-// Its sign-in with a Google account (`acp --login`, `agy login`).
-const TOKEN_FILE = 'antigravity-cli/antigravity-oauth-token';
+// Its sign-in with a Google account (`acp --login`, `agy login`): 1.5.31
+// writes `-unified` (`{token, auth_method, unified: true, …}`), earlier
+// versions the plain name.
+const TOKEN_FILES = ['antigravity-cli/antigravity-oauth-token-unified', 'antigravity-cli/antigravity-oauth-token'];
 // The sign-in method its ACP server uses, as `authenticate` saves it.
 const AUTH_STATE_FILE = 'antigravity-cli/cache/acp-auth-state.json';
 const API_KEY_METHOD = 'gemini-api-key';
@@ -25,13 +27,16 @@ export default function antigravity({ descriptor, home, launch, nodePath, enviro
   // The app config's key (provideKey), with no Google sign-in in the project.
   let keyed = false;
   const run = (...args) => (launch.endsWith('.js') ? [nodePath, launch, ...args] : [launch, ...args]);
-  const tokenFile = home ? join(home, TOKEN_FILE) : undefined;
+  const tokenFiles = home ? TOKEN_FILES.map((file) => join(home, file)) : [];
   const authStateFile = home ? join(home, AUTH_STATE_FILE) : undefined;
   // A Google sign-in: its token file, unless a failed refresh emptied it.
   const signedInWithGoogle = async () => {
-    if (!tokenFile || !(await exists(tokenFile))) return false;
-    const token = (await readText(tokenFile)).trim();
-    return Boolean(token) && !/"token"\s*:\s*null/.test(token);
+    for (const tokenFile of tokenFiles) {
+      if (!(await exists(tokenFile))) continue;
+      const token = (await readText(tokenFile)).trim();
+      if (token && !/"token"\s*:\s*null/.test(token)) return true;
+    }
+    return false;
   };
   return {
     env,
