@@ -82,12 +82,19 @@ export default function codex({ descriptor, home, nodePath, modules }) {
           ...(resume === 'last' ? ['resume', '--last'] : resume === 'pick' ? ['resume'] : resume ? ['resume', resume] : [])
         ]
       : undefined,
-    // An executor's chat (orchestrators.js) works in a folder of its own, and
-    // writes in the workspace: Codex's "Full access" mode, as the image's
-    // config.toml has for every chat (sandbox_mode), which a new chat's
-    // default mode (Auto review) would narrow to its working folder. Its tools
-    // cannot be limited per chat.
-    executor: () => ({ settings: { options: { mode: 'agent-full-access' } } }),
+    // Codex's modes other than Full access run every command in its own
+    // sandbox (bubblewrap, with the network off), where code flower's commands
+    // cannot reach the bridge's Unix sockets. code flower runs Codex as it runs
+    // the other agents, without a sandbox of its own: the sandbox is the
+    // boundary. Its adapter starts every chat, a new one or one opened again,
+    // in Full access (INITIAL_AGENT_MODE, agent.json), and the windows and the
+    // chat's record never get its mode setting, so it stays there. Its
+    // terminal UI still has the other modes.
+    adjustUpdate: (update) =>
+      update?.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)
+        ? { ...update, configOptions: withoutMode(update.configOptions) }
+        : undefined,
+    adjustResult: (result) => (Array.isArray(result?.configOptions) ? { ...result, configOptions: withoutMode(result.configOptions), modes: undefined } : undefined),
     // The chat its terminal UI wrote last: sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl.
     async lastSession({ since }) {
       if (!home) return undefined;
@@ -128,6 +135,8 @@ export default function codex({ descriptor, home, nodePath, modules }) {
     limitsCommand: modules ? () => [nodePath, join(modules, '@openai/codex/bin/codex.js'), 'app-server'] : undefined
   };
 }
+
+const withoutMode = (options) => options.filter((option) => option?.category !== 'mode');
 
 // Waits until the app-server takes connections on its socket.
 async function listening(socketPath) {

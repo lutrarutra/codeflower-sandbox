@@ -419,6 +419,39 @@ test("OpenCode's model follows its mode, in every window and in a new chat", asy
   assert.equal(model(fresh.configOptions), 'openrouter/qwen/qwen3-32b');
 });
 
+test("never shows Codex's modes, which would run its commands in a sandbox of its own", async (t) => {
+  const agents = createAgents({
+    nodePath: process.execPath,
+    launch: { codex: fakeAgent },
+    environment: {},
+    agents: (await loadRegistry()).filter(({ descriptor }) => descriptor.id === 'codex')
+  });
+  // Its adapter starts every chat, new or opened again, in Full access.
+  assert.equal(agents.codex.env.INITIAL_AGENT_MODE, 'agent-full-access');
+  const { bridge } = await startTestBridge(t, { agentName: 'codex', agent: agents.codex });
+  const window = await openSocket(bridge.address);
+  const other = await openSocket(bridge.address);
+  t.after(() => closeSocket(window));
+  t.after(() => closeSocket(other));
+  await initialize(window);
+  await initialize(other);
+  const ids = (options) => options.map((option) => option.id);
+
+  const created = (await call(window, 'session/new', { cwd: '/workspace', mcpServers: [] })).result;
+  assert.deepEqual(ids(created.configOptions), ['effort']);
+  const { sessionId } = created;
+  const resumed = (await call(other, 'session/resume', { sessionId, cwd: '/workspace', mcpServers: [] })).result;
+  assert.deepEqual(ids(resumed.configOptions), ['effort']);
+  // A change of another setting, and one the agent makes itself.
+  const changed = receive(other, (message) => message.params?.update?.sessionUpdate === 'config_option_update');
+  const set = (await call(window, 'session/set_config_option', { sessionId, configId: 'effort', value: 'low' })).result;
+  assert.deepEqual(ids(set.configOptions), ['effort']);
+  assert.deepEqual(ids((await changed).params.update.configOptions), ['effort']);
+  const left = receive(window, (message) => message.params?.update?.sessionUpdate === 'config_option_update');
+  await prompt(window, sessionId, 'leave plan mode');
+  assert.deepEqual(ids((await left).params.update.configOptions), ['effort']);
+});
+
 test('describes every built-in agent completely', async () => {
   for (const { descriptor } of await loadRegistry()) {
     assert.match(descriptor.id, /^[a-z][a-z0-9-]*$/);

@@ -3039,6 +3039,10 @@ export async function startBridge(options) {
         }
         if (message.error && retryWithoutMcp(host, request, message.error)) return;
         if (message.error && chatLost(host, request, message)) return;
+        // The agent's own corrections of its answers (index.js's adjustResult,
+        // e.g. Codex's settings without its mode), before anything records or reads them.
+        const adjustedResult = message.error ? undefined : agent.adjustResult?.(message.result);
+        if (adjustedResult) message = { ...message, result: adjustedResult };
         const turn = request.method === 'session/prompt' ? endTurn(request, message) : undefined;
         recorder?.fromAgent(message, turn);
         // Attaches answer once the recorder caught up.

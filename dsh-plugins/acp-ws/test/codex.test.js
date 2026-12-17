@@ -37,6 +37,27 @@ test('runs a shared app-server that its adapter and its terminal UI both join', 
   await ready();
 });
 
+test('leaves its mode out of the settings it reports, and nothing else', async () => {
+  const codex = await codexAgent();
+  const mode = { id: 'mode', category: 'mode', type: 'select', currentValue: 'agent-full-access', options: [] };
+  const model = { id: 'model', category: 'model', type: 'select', currentValue: 'gpt', options: [] };
+  assert.deepEqual(codex.adjustResult({ sessionId: 's', configOptions: [mode, model], modes: { currentModeId: 'agent-full-access', availableModes: [] } }), {
+    sessionId: 's',
+    configOptions: [model],
+    modes: undefined
+  });
+  assert.equal(codex.adjustResult({ stopReason: 'end_turn' }), undefined);
+  assert.equal(codex.adjustResult(undefined), undefined);
+  assert.deepEqual(codex.adjustUpdate({ sessionUpdate: 'config_option_update', configOptions: [mode, model] }), {
+    sessionUpdate: 'config_option_update',
+    configOptions: [model]
+  });
+  assert.equal(codex.adjustUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' } }), undefined);
+  // Every chat starts in Full access: no sandbox of Codex's own.
+  assert.equal(codex.env.INITIAL_AGENT_MODE, 'agent-full-access');
+  assert.equal(codex.executor, undefined);
+});
+
 test('has no terminal UI where Codex is not installed (tests, a fake agent)', async () => {
   const codex = await codexAgent(null);
   assert.equal(codex.companion, undefined);
