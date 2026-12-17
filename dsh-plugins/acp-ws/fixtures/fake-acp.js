@@ -1,5 +1,5 @@
 import { mkdirSync, writeFileSync, writeSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -60,6 +60,8 @@ let nextMessage = 1;
 let clientSubagents = false;
 let nextChild = 1;
 const runningChildren = new Map();
+// codeflower task's checks so far, by the task they check.
+const checks = new Map();
 
 function update(sessionId, value) {
   send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: value } });
@@ -214,6 +216,11 @@ function reply(sessionId, id, text, usage) {
 
 input.on('line', async (line) => {
   const message = JSON.parse(line);
+  // A session started anew never takes the id of one continued here.
+  if (['session/resume', 'session/load'].includes(message.method)) {
+    const number = Number(/^session-(\d+)$/.exec(message.params?.sessionId ?? '')?.[1]);
+    if (number >= nextSession) nextSession = number + 1;
+  }
   if (message.method === undefined && waiting.has(message.id)) {
     const resolve = waiting.get(message.id);
     waiting.delete(message.id);
@@ -475,6 +482,46 @@ input.on('line', async (line) => {
         reply(sessionId, message.id, `outcome ${result.outcome.optionId ?? result.outcome.outcome}`);
         break;
       }
+      if (text?.startsWith("You are checking another agent's work") || text?.startsWith('Answer with the verdict line alone')) {
+        // codeflower task's check: the task's text says what the checker does.
+        const { sessionId } = message.params;
+        const brief = text.startsWith('Answer') ? (tasks.get(sessionId)?.brief ?? '') : text;
+        tasks.get(sessionId).brief = brief;
+        const task = /# The task\n\n([\s\S]*?)\n# The agent's last message/.exec(brief)?.[1] ?? '';
+        const output = /# Files in `([^`]+)`/.exec(brief)?.[1];
+        const key = task.split('\n')[0];
+        const count = text.startsWith('Answer') ? (checks.get(key) ?? 0) : (checks.get(key) ?? 0) + 1;
+        checks.set(key, count);
+        if (task.includes('checker stalls')) {
+          pendingPrompt = message.id;
+          break;
+        }
+        if (task.includes('checker writes') && output && (count === 1 || !task.includes('once'))) {
+          mkdirSync(output, { recursive: true });
+          writeFileSync(join(output, `checker-${count}.txt`), 'fixed it');
+        }
+        if (task.includes('checker asks to edit')) {
+          const permission = await request('session/request_permission', {
+            sessionId,
+            toolCall: { toolCallId: `edit-${count}`, title: 'Edit results.csv', kind: 'edit' },
+            options: [
+              { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'no', name: 'Reject', kind: 'reject_once' }
+            ]
+          });
+          update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `edit ${permission.outcome.optionId}\n` } });
+        }
+        const verdict = task.includes('checker mumbles')
+          ? 'Looks fine to me, mostly.'
+          : task.includes('never done') || (task.includes('met in round 2') && count < 2)
+            ? `GOAL_VERDICT: not_met\n- figure ${count} is missing (looked in the output folder)\n- more to do`
+            : task.includes('impossible')
+              ? 'GOAL_VERDICT: impossible\nThe data is indeed missing.'
+              : 'GOAL_VERDICT: met\nAll parts are done.';
+        const previous = /# What the previous check found\n\nCheck these points first\.\n\n([^\n]*)/.exec(brief)?.[1];
+        reply(sessionId, message.id, `${verdict}${previous && !task.includes('checker mumbles') ? `\nrechecked: ${previous}` : ''}`);
+        break;
+      }
       if (text?.startsWith('Before this run ends')) {
         // codeflower task's status check: the task text says how it went.
         const task = tasks.get(message.params.sessionId)?.task ?? '';
@@ -486,7 +533,7 @@ input.on('line', async (line) => {
         reply(message.params.sessionId, message.id, `TASK_STATUS: ${status}`);
         break;
       }
-      if (text?.includes('task:')) {
+      if (text?.includes('task:') || text?.startsWith('An independent check') || text?.startsWith('The task is not done yet')) {
         // A codeflower task: ask what a user would answer, write the report, report back.
         const { sessionId } = message.params;
         const state = tasks.get(sessionId);
@@ -544,7 +591,7 @@ input.on('line', async (line) => {
           requestedSchema: { type: 'object', properties: {} }
         });
         const report = /at (\S+report\.html)/.exec(text)?.[1];
-        if (report && !text.includes('no report file')) {
+        if (report && !text.includes('no report file') && !state.task.includes('no report file')) {
           mkdirSync(dirname(report), { recursive: true });
           writeFileSync(report, '<html></html>');
         }
@@ -553,7 +600,8 @@ input.on('line', async (line) => {
           message.id,
           `worked (${permission.outcome.optionId}, question ${question.action}, ` +
             `system prompt ${state.systemPrompt ? 'given' : 'missing'}, turn ${state.turns}` +
-            `${state.mcp?.length ? `, mcp ${state.mcp.join(' ')}` : ''})`
+            `${state.mcp?.length ? `, mcp ${state.mcp.join(' ')}` : ''})` +
+            `${state.task.includes('impossible') && !state.task.includes('unclaimed') ? '\nTASK_IMPOSSIBLE: the data is missing' : ''}`
         );
         break;
       }

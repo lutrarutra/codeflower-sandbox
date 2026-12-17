@@ -9,6 +9,7 @@ import {
   continuationKind,
   continuationPrompt,
   findChoice,
+  firstLine,
   firstPrompt,
   parseStatus,
   renderInstructions,
@@ -23,7 +24,8 @@ const templateDirectory = fileURLToPath(new URL('../../../templates/task/', impo
 const templates = {
   instructions: template,
   continue: await readFile(join(templateDirectory, 'continue.md'), 'utf8'),
-  wrapUp: await readFile(join(templateDirectory, 'wrap-up.md'), 'utf8')
+  wrapUp: await readFile(join(templateDirectory, 'wrap-up.md'), 'utf8'),
+  verify: await readFile(join(templateDirectory, 'verify.md'), 'utf8')
 };
 
 function fakeAgentDefinition(options = {}) {
@@ -130,6 +132,13 @@ test('the status line is read from the end of the answer', () => {
   assert.equal(parseStatus('I think so').status, 'unknown');
 });
 
+test('a message takes the first line of the findings, with a heading the line after it', () => {
+  assert.equal(firstLine('- figure 3 is missing\n- tests fail'), 'figure 3 is missing');
+  assert.equal(firstLine('**Why not met:**\n- **Missing:** `sd.csv` is not there'), 'Why not met: Missing: sd.csv is not there');
+  assert.equal(firstLine('All deliverables present and correct:\n- `means.csv` matches'), 'All deliverables present and correct: means.csv matches');
+  assert.equal(firstLine(''), '');
+});
+
 test('a task becomes a goal unless it is too long or the agent has none', () => {
   const task = { task: 'task: cluster', output: '/data/output/r', report: true };
   assert.equal(
@@ -157,14 +166,31 @@ test('a task runs as a recorded session, with permissions allowed and questions 
 
   const entries = await transcript(root, result.sessionKey);
   assert.equal(entries[0].kind, 'prompt');
-  assert.match(entries[0].prompt[0].text, /^\/goal task: cluster the cells/);
+  // A plain prompt: the agent's own /goal only with nativeGoal.
+  assert.match(entries[0].prompt[0].text, /^task: cluster the cells/);
   assert.deepEqual(entries.find((entry) => entry.kind === 'permission_outcome').outcome, {
     outcome: 'selected',
     optionId: 'always'
   });
   assert.equal(entries.find((entry) => entry.kind === 'question_outcome').action, 'decline');
   assert.match(agentText(entries), /system prompt given/);
-  assert.match(agentText(entries), /TASK_STATUS: complete/);
+  // The check ran in a session of its own, recorded as a child of the task's.
+  assert.equal(entries.filter((entry) => entry.kind === 'prompt').length, 1);
+  assert.equal(result.message, 'All parts are done.');
+  assert.deepEqual(
+    result.verdicts.map(({ round, status, by, sessionKeys }) => ({ round, status, by, sessionKeys })),
+    [{ round: 1, status: 'met', by: 'verifier', sessionKeys: ['claude-session-2'] }]
+  );
+  const meta = JSON.parse(await readFile(join(root, 'sessions', 'claude-session-2', 'meta.json'), 'utf8'));
+  assert.equal(meta.parentKey, 'claude-session-1');
+  assert.equal(meta.subagent.title, 'Check after round 1');
+  assert.equal(meta.subagent.state, 'completed');
+  const check = await transcript(root, 'claude-session-2');
+  assert.match(check[0].prompt[0].text, /^You are checking another agent's work/);
+  assert.match(check[0].prompt[0].text, /# The task\n\ntask: cluster the cells/);
+  assert.match(check[0].prompt[0].text, /<agent-message>\nworked \(always/);
+  assert.match(check[0].prompt[0].text, /report\.html \(13 bytes\)/);
+  assert.match(check[0].prompt[0].text, /passes `storyteller check`/);
 
   // The session is released for VS Code to continue it.
   await assert.rejects(stat(join(root, 'sessions', result.sessionKey, 'lease.json')));
@@ -223,24 +249,56 @@ test('a task that stays unfinished wraps up and ends unmet after its rounds', as
   assert.equal(result.status, 'unmet');
   assert.equal(result.rounds, 2);
   assert.equal(result.wrapUp.reason, 'rounds');
-  assert.match(result.message, /after 2 rounds; wrapped up: more to do/);
+  assert.equal(result.message, 'Still not done after 2 rounds; wrapped up. The last check found: figure 2 is missing (looked in the output folder)');
+  assert.deepEqual(result.verdicts.map((verdict) => verdict.status), ['not_met', 'not_met']);
   const prompts = (await transcript(root, result.sessionKey)).filter((entry) => entry.kind === 'prompt');
-  // Goal, status check, goal again, status check, wrap-up, status check.
-  assert.equal(prompts.length, 6);
-  assert.equal(prompts[2].prompt[0].text, prompts[0].prompt[0].text);
-  assert.match(prompts[4].prompt[0].text, /^This run is out of rounds\. Do not start new work/);
-  assert.match(prompts[4].prompt[0].text, /storyteller check reports\/task\.html/);
+  // The task, what the check found, the wrap-up: no status checks in the task's session.
+  assert.equal(prompts.length, 3);
+  assert.match(prompts[1].prompt[0].text, /^An independent check of your work after round 1 found/);
+  assert.match(prompts[1].prompt[0].text, /- figure 1 is missing \(looked in the output folder\)\n- more to do/);
+  assert.match(prompts[2].prompt[0].text, /^This run is out of rounds\. Do not start new work/);
+  assert.match(prompts[2].prompt[0].text, /storyteller check reports\/task\.html/);
+  // The second check had the first's findings to check first.
+  const second = await transcript(root, result.verdicts[1].sessionKeys[0]);
+  assert.match(second[0].prompt[0].text, /# What the previous check found\n\nCheck these points first\.\n\n- figure 1 is missing/);
+  assert.match(agentText(second), /rechecked: - figure 1 is missing/);
 });
 
-test('the wrap-up clears the goal first where the agent can', async (t) => {
-  const { root, result } = await run(t, { task: 'task: never done' }, { goal: { maxLength: 4000, clear: '/goal clear' } });
+test('with nativeGoal the task is the agent\'s goal, which the wrap-up clears first', async (t) => {
+  const { root, result } = await run(t, { task: 'task: never done', nativeGoal: true }, { goal: { maxLength: 4000, clear: '/goal clear' } });
   assert.equal(result.status, 'unmet');
   assert.equal(result.wrapUp.reason, 'rounds');
   const prompts = (await transcript(root, result.sessionKey)).filter((entry) => entry.kind === 'prompt');
-  // Goal, status check, goal again, status check, clear, wrap-up, status check.
-  assert.equal(prompts.length, 7);
-  assert.equal(prompts[4].prompt[0].text, '/goal clear');
-  assert.match(prompts[5].prompt[0].text, /^This run is out of rounds\. Do not start new work/);
+  // Goal, what the check found, clear, wrap-up.
+  assert.equal(prompts.length, 4);
+  assert.match(prompts[0].prompt[0].text, /^\/goal task: never done/);
+  assert.match(prompts[1].prompt[0].text, /^An independent check/);
+  assert.equal(prompts[2].prompt[0].text, '/goal clear');
+  assert.match(prompts[3].prompt[0].text, /^This run is out of rounds\. Do not start new work/);
+});
+
+test('without nativeGoal the wrap-up sends no clear, and an agent without /goal refuses nativeGoal', async (t) => {
+  const { root, result } = await run(t, { task: 'task: never done' }, { goal: { maxLength: 4000, clear: '/goal clear' } });
+  const prompts = (await transcript(root, result.sessionKey)).filter((entry) => entry.kind === 'prompt');
+  assert.ok(prompts.every((entry) => !entry.prompt[0].text.startsWith('/goal')));
+
+  const refused = await run(t, { task: 'task: x', nativeGoal: true }, { goal: undefined });
+  assert.equal(refused.result.status, 'failed');
+  assert.equal(refused.result.message, '--native-goal: Fake has no /goal command');
+  assert.equal(refused.result.rounds, 0);
+});
+
+test('verify self asks the agent itself, as before', async (t) => {
+  const { root, result } = await run(t, { task: 'task: never done', verify: 'self' });
+  assert.equal(result.status, 'unmet');
+  assert.match(result.message, /after 2 rounds; wrapped up: more to do/);
+  assert.equal(result.verdicts, undefined);
+  const prompts = (await transcript(root, result.sessionKey)).filter((entry) => entry.kind === 'prompt');
+  // Task, status check, continue, status check, wrap-up, status check.
+  assert.equal(prompts.length, 6);
+  assert.match(prompts[1].prompt[0].text, /^Before this run ends/);
+  assert.equal(prompts[2].prompt[0].text, 'The task is not done yet (more to do). Continue working on it until it is.');
+  assert.deepEqual(await readdir(join(root, 'sessions')), ['claude-session-1']);
 });
 
 test('a task whose time is almost up is cut short and wraps up', async (t) => {
@@ -250,7 +308,7 @@ test('a task whose time is almost up is cut short and wraps up', async (t) => {
   assert.equal(result.status, 'unmet');
   assert.equal(result.rounds, 1);
   assert.equal(result.wrapUp.reason, 'time');
-  assert.match(result.message, /^The time limit was near; wrapped up: more to do/);
+  assert.equal(result.message, 'The time limit was near; wrapped up, before a check found it done');
   assert.match(printed, /wrapping up: the time is almost up/);
   const entries = await transcript(root, result.sessionKey);
   assert.equal(entries.find((entry) => entry.kind === 'turn_end').stopReason, 'cancelled');
@@ -271,7 +329,7 @@ test('a task that is interrupted during execution wraps up graciously', async (t
   assert.equal(result.status, 'unmet');
   assert.equal(result.rounds, 1);
   assert.equal(result.wrapUp.reason, 'interrupt');
-  assert.match(result.message, /^Interrupted; wrapped up: more to do/);
+  assert.equal(result.message, 'Interrupted; wrapped up, before a check found it done');
   assert.match(printed, /wrapping up: interrupted/);
   const entries = await transcript(root, result.sessionKey);
   assert.equal(entries.find((entry) => entry.kind === 'turn_end').stopReason, 'cancelled');
@@ -290,7 +348,7 @@ test('a task that receives a wrap-up file trigger wraps up graciously', async (t
   assert.equal(result.status, 'unmet');
   assert.equal(result.rounds, 1);
   assert.equal(result.wrapUp.reason, 'interrupt');
-  assert.match(result.message, /^Interrupted; wrapped up: more to do/);
+  assert.equal(result.message, 'Interrupted; wrapped up, before a check found it done');
   assert.match(printed, /wrapping up: interrupted/);
   const prompts = (await transcript(root, result.sessionKey))
     .filter((entry) => entry.kind === 'prompt')
@@ -314,14 +372,17 @@ test('cancelling with a cancel file trigger during wrap up ends the task as canc
 test('a missing report keeps the task going', async (t) => {
   const { result } = await run(t, { task: 'task: but write no report file' });
   assert.equal(result.status, 'unmet');
-  assert.match(result.message, /no report at/);
+  assert.match(result.message, /The last check found: There is no report at .+report\.html\.$/);
   assert.equal(result.report.exists, false);
+  // The report decides without asking the check.
+  assert.deepEqual(result.verdicts.map((verdict) => verdict.by), ['report', 'report']);
+  assert.equal(result.verdicts[0].sessionKeys, undefined);
 });
 
 test('a report that fails storyteller check is not marked completed', async (t) => {
   const { result } = await run(t, { task: 'task: cluster' }, undefined, { checkExit: 1 });
   assert.equal(result.status, 'unmet');
-  assert.match(result.message, /storyteller check failed: checked .+\/report\.html/);
+  assert.match(result.message, /fails storyteller check: checked .+\/report\.html$/);
   assert.equal(result.report.checked, false);
   assert.match(result.report.check, /checked .+\/report\.html/);
 });
@@ -474,25 +535,29 @@ test('a task records its session before it works, and a later attempt continues 
   assert.match(second.printed, /Continuing the session after an interruption/);
 
   const prompts = (await transcript(context.root, first.result.sessionKey)).filter((entry) => entry.kind === 'prompt');
-  assert.equal(prompts.length, 4);
-  assert.match(prompts[2].prompt[0].text, /^This `codeflower task` run continues/);
-  assert.match(prompts[2].prompt[0].text, /interrupted/);
-  assert.match(prompts[2].prompt[0].text, /task: cluster the cells/);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1].prompt[0].text, /^This `codeflower task` run continues/);
+  assert.match(prompts[1].prompt[0].text, /interrupted/);
+  assert.match(prompts[1].prompt[0].text, /task: cluster the cells/);
 });
 
-test('a finished task takes a follow-up, which later rounds have as their goal', async (t) => {
+test('a finished task takes a follow-up, which the check judges', async (t) => {
   const context = await setup(t, { task: 'task: cluster the cells' });
   await attempt(context);
+  // The fake numbers its sessions from 1 in every process: this attempt's checks get their own.
   const { result } = await attempt(context, undefined, {
     number: 2,
-    attempt: { followUp: 'task: also plot the genes, never done', maxRounds: 2 }
+    attempt: { followUp: 'task: also plot the genes, never done', maxRounds: 2 },
+    environment: { ...process.env, CLAUDE_CONFIG_DIR: join(context.root, 'claude-home'), VIRTUAL_ENV: context.venv, FAKE_ACP_FIRST_SESSION: '10' }
   });
   assert.equal(result.status, 'unmet');
   assert.equal(result.rounds, 2);
   assert.deepEqual(result.continuation, { kind: 'completed', followUp: true });
   const prompts = (await transcript(context.root, result.sessionKey)).filter((entry) => entry.kind === 'prompt');
-  assert.match(prompts[2].prompt[0].text, /# Follow-up request from the user\n\ntask: also plot the genes, never done/);
-  assert.match(prompts[4].prompt[0].text, /^\/goal task: also plot the genes, never done\n\nDone only when/);
+  assert.match(prompts[1].prompt[0].text, /# Follow-up request from the user\n\ntask: also plot the genes, never done/);
+  assert.match(prompts[2].prompt[0].text, /^An independent check of your work after round 1/);
+  const check = await transcript(context.root, result.verdicts[0].sessionKeys[0]);
+  assert.match(check[0].prompt[0].text, /# The follow-up request\n\n[^\n]+\n[^\n]+\n\ntask: also plot the genes, never done/);
 });
 
 test('session/load continues a session when the agent has no session/resume, without recording its replay', async (t) => {
@@ -508,11 +573,12 @@ test('session/load continues a session when the agent has no session/resume, wit
 test('a session that cannot be continued fails the attempt instead of starting another', async (t) => {
   const context = await setup(t, { task: 'task: cluster the cells' });
   await attempt(context);
+  const sessions = await readdir(join(context.root, 'sessions'));
   const { result } = await attempt(context, { args: ['--resume-fails'] }, { number: 2 });
   assert.equal(result.status, 'failed');
   assert.match(result.message, /could not continue the task's session: Session not found/);
   assert.equal(result.sessionKey, 'claude-session-1');
-  assert.deepEqual(await readdir(join(context.root, 'sessions')), ['claude-session-1']);
+  assert.deepEqual(await readdir(join(context.root, 'sessions')), sessions);
 });
 
 test('a session open on another worker is not continued', async (t) => {
@@ -536,5 +602,107 @@ test('an attempt after one that never started a session starts over', async (t) 
   assert.deepEqual(result.continuation, { kind: 'restart', followUp: false });
   assert.match(printed, /Starting over/);
   const prompts = (await transcript(context.root, result.sessionKey)).filter((entry) => entry.kind === 'prompt');
-  assert.match(prompts[0].prompt[0].text, /^\/goal task: cluster the cells/);
+  assert.match(prompts[0].prompt[0].text, /^task: cluster the cells/);
+});
+
+test('what the check found is the next round, until it finds the task done', async (t) => {
+  const { root, result } = await run(t, { task: 'task: met in round 2', report: false, progress: 'json' });
+  assert.equal(result.status, 'completed');
+  assert.equal(result.rounds, 2);
+  assert.deepEqual(result.verdicts.map((verdict) => verdict.status), ['not_met', 'met']);
+  assert.equal(result.verdicts[0].findings, '- figure 1 is missing (looked in the output folder)\n- more to do');
+  const prompts = (await transcript(root, result.sessionKey)).filter((entry) => entry.kind === 'prompt');
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1].prompt[0].text, /^An independent check of your work after round 1 found that the task is not done yet:\n\n- figure 1 is missing/);
+  // Two checks, each a child of the task's session.
+  const sessions = (await readdir(join(root, 'sessions'))).sort();
+  assert.deepEqual(sessions, ['claude-session-1', 'claude-session-2', 'claude-session-3']);
+});
+
+test('the round events name the check and what it found', async (t) => {
+  const { printed } = await run(t, { task: 'task: met in round 2', report: false, progress: 'json' });
+  const events = printed.trim().split('\n').map((line) => JSON.parse(line));
+  const phases = events.filter((event) => event.type === 'phase').map((event) => event.phase);
+  assert.deepEqual(phases, ['Round 1/2 · working', 'Round 1/2 · checking', 'Round 2/2 · working', 'Round 2/2 · checking']);
+  const round = events.find((event) => event.type === 'round');
+  assert.deepEqual(round, { codeflowerTask: true, type: 'round', round: 2, maxRounds: 2, reason: 'figure 1 is missing (looked in the output folder)' });
+});
+
+test('an impossible task needs the agent to say so and the check to agree', async (t) => {
+  const { result } = await run(t, { task: 'task: impossible' });
+  assert.equal(result.status, 'unmet');
+  assert.equal(result.rounds, 1);
+  assert.equal(result.message, 'the data is missing');
+  assert.equal(result.verdicts[0].status, 'impossible');
+  assert.equal(result.verdicts[0].claim, 'the data is missing');
+
+  // The check alone cannot end a task as impossible.
+  const unclaimed = await run(t, { task: 'task: impossible but unclaimed', report: false, maxRounds: 1 });
+  assert.equal(unclaimed.result.status, 'unmet');
+  assert.equal(unclaimed.result.wrapUp.reason, 'rounds');
+  assert.equal(unclaimed.result.verdicts[0].status, 'not_met');
+  assert.equal(unclaimed.result.verdicts[0].findings, 'The data is indeed missing.');
+});
+
+test('a check without a verdict line is asked once more, then counts as not done', async (t) => {
+  const { root, result } = await run(t, { task: 'task: checker mumbles', report: false });
+  assert.equal(result.status, 'unmet');
+  assert.deepEqual(result.verdicts.map((verdict) => [verdict.status, verdict.unparsed]), [['not_met', true], ['not_met', true]]);
+  const check = (await transcript(root, result.verdicts[0].sessionKeys[0])).filter((entry) => entry.kind === 'prompt');
+  assert.equal(check.length, 2);
+  assert.match(check[1].prompt[0].text, /^Answer with the verdict line alone now/);
+  const prompts = (await transcript(root, result.sessionKey)).filter((entry) => entry.kind === 'prompt');
+  assert.equal(prompts[1].prompt[0].text, 'The task is not done yet (the check did not say what is missing). Continue working on it until it is.');
+});
+
+test('a check that changes the results is done again, and not counted when it does so twice', async (t) => {
+  const once = await run(t, { task: 'task: checker writes once', report: false });
+  assert.equal(once.result.status, 'completed');
+  assert.equal(once.result.verdicts[0].sessionKeys.length, 2);
+  assert.match(once.printed, /the check changed files, so it does not count: .+checker-1\.txt/);
+
+  const twice = await run(t, { task: 'task: checker writes', report: false, maxRounds: 1 });
+  assert.equal(twice.result.status, 'unmet');
+  const [verdict] = twice.result.verdicts;
+  assert.equal(verdict.by, 'changed');
+  assert.deepEqual(verdict.changed, [join(twice.output, 'checker-2.txt')]);
+  assert.match(verdict.findings, /^The check could not be completed: it changed these files/);
+  assert.match(twice.result.message, /The last check found: The check could not be completed/);
+});
+
+test("the check's requests to edit are refused", async (t) => {
+  const { root, result } = await run(t, { task: 'task: checker asks to edit', report: false });
+  assert.equal(result.status, 'completed');
+  const check = await transcript(root, result.verdicts[0].sessionKeys[0]);
+  assert.deepEqual(check.find((entry) => entry.kind === 'permission_outcome').outcome, { outcome: 'selected', optionId: 'no' });
+  assert.match(agentText(check), /edit no/);
+});
+
+test('a check that takes too long counts as not done', async (t) => {
+  const { result } = await run(t, { task: 'task: checker stalls', report: false, maxRounds: 1 }, undefined, { verifyTimeoutMs: 200 });
+  assert.equal(result.status, 'unmet');
+  assert.equal(result.verdicts[0].timedOut, true);
+  assert.equal(result.verdicts[0].status, 'not_met');
+});
+
+test('a wrap-up during the check stops it and writes up', async (t) => {
+  const { root, result } = await run(t, { task: 'task: checker stalls', report: false }, undefined, {
+    attempt: { wrapUpAt: new Date(Date.now() + 400).toISOString() }
+  });
+  assert.equal(result.status, 'unmet');
+  assert.equal(result.wrapUp.reason, 'time');
+  assert.equal(result.verdicts, undefined);
+  assert.equal(result.message, 'The time limit was near; wrapped up, before a check found it done');
+  const prompts = (await transcript(root, result.sessionKey)).filter((entry) => entry.kind === 'prompt');
+  assert.match(prompts.at(-1).prompt[0].text, /^This run's time is almost up\./);
+});
+
+test('a continued task is told what the last check found', async (t) => {
+  const context = await setup(t, { task: 'task: never done', report: false, maxRounds: 1 });
+  const first = await attempt(context);
+  assert.equal(first.result.status, 'unmet');
+  await attempt(context, undefined, { number: 2 });
+  const prompts = (await transcript(context.root, first.result.sessionKey)).filter((entry) => entry.kind === 'prompt');
+  const continuation = prompts.find((entry) => entry.prompt[0].text.startsWith('This `codeflower task` run continues'));
+  assert.match(continuation.prompt[0].text, /before the task was done: Still not done after 1 rounds; wrapped up\. The last check found: figure 1 is missing[^\n]*\n\nThe last check found:\n\n- figure 1 is missing/);
 });

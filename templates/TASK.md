@@ -16,6 +16,10 @@ show them files.
 - **Deliverables go to `{{output}}`**: the main result tables, figures and the scripts that
   make them, so the user can rerun them. The input folders are read-only. Work in the
   workspace as usual and copy the deliverables there as they become final.
+- **Each time you stop, your work is checked** by an independent reviewer that looks at the
+  results, not at what you say about them. When the task is not done, you get back what is
+  missing. When the task cannot be done at all (e.g. the data it needs is not there), say why
+  and end your answer with a line `TASK_IMPOSSIBLE: the reason`.
 - `codeflower-show` has no viewer in this run; skip it. Nobody can upload files either
   (`codeflower-upload`): note what is missing in the summary.
 {{#report}}

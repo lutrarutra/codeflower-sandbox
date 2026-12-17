@@ -266,7 +266,8 @@ if (process.env.CODEFLOWER_TASK_ATTEMPT_FILE) {
     templates: {
       instructions: await readFile(`${TEMPLATES}/TASK.md`, 'utf8'),
       continue: await readFile(`${TEMPLATES}/task/continue.md`, 'utf8'),
-      wrapUp: await readFile(`${TEMPLATES}/task/wrap-up.md`, 'utf8')
+      wrapUp: await readFile(`${TEMPLATES}/task/wrap-up.md`, 'utf8'),
+      verify: await readFile(`${TEMPLATES}/task/verify.md`, 'utf8')
     },
     signal: aborting.signal,
     wrapUpSignal: wrapUpController.signal,

@@ -11,15 +11,34 @@ import { createSessionStore, readJson, sessionKey, writeJsonAtomically } from '.
 import { createUsage, dshTokens } from './usage.js';
 import { createSubagentSettings, mergeMeta, settingsEffects } from './subagents/settings.js';
 import { createSubagentTracker } from './subagents/tracker.js';
+import {
+  changedPaths,
+  describeReport,
+  feedbackPrompt,
+  impossibleClaim,
+  listFolder,
+  parseVerdict,
+  readProgress,
+  rejectOption,
+  rejectsWrite,
+  snapshot,
+  verifyBrief,
+  watchedFolders
+} from './verify.js';
 
 // A task runs the agent without VS Code: the runner is its ACP client. It
-// sets the task as the agent's goal, answers what a user would (permissions
-// allowed, questions declined), and asks after each round whether the task is
-// done, as goal outcomes reach only some clients.
+// gives the agent the task, answers what a user would (permissions allowed,
+// questions declined), and after each round has the work checked: by a fresh
+// session of the same agent that looks at the results (verify.js), or with
+// `verify: self` by asking the agent itself. The loop is the runner's, the
+// same for every agent; the agent's own /goal is used only when asked for.
 
 export const EXIT_CODES = { completed: 0, failed: 1, unmet: 2, not_signed_in: 3, cancelled: 130 };
 
 const DEFAULT_ROUNDS = 3;
+// How long the verifier may take for one check.
+const VERIFY_TURN_MS = 10 * 60_000;
+const VERDICT_REMINDER = 'Answer with the verdict line alone now: GOAL_VERDICT: met | not_met | impossible';
 // The app stops the sandbox 15 s after asking; the turn's end must be recorded before.
 const CANCEL_GRACE_MS = 8_000;
 const STATUS_PATTERN = /TASK_STATUS:\s*(complete|incomplete|impossible)\b[\s:—–-]*(.*)/i;
@@ -171,6 +190,24 @@ export function currentSettings(configOptions, ids = []) {
     if (key === 'model' || key === 'effort' || ids.includes(option.id)) settings[key] = valueName(option.currentValue);
   }
   return settings;
+}
+
+// The first line of findings, for a message: a heading that ends in a colon
+// takes the line after it along.
+export function firstLine(text) {
+  const lines = String(text ?? '')
+    .split('\n')
+    .map((line) => line.replace(/\*\*|__|`/g, '').trim().replace(/^[-*•\d.)\s]+/, '').trim())
+    .filter(Boolean);
+  const [first = '', second] = lines;
+  return (first.endsWith(':') && second ? `${first} ${second}` : first).slice(0, 300);
+}
+
+/** What a continued task is told about how its last attempt ended: the last check's findings when it had one. */
+export function previousMessage(previous) {
+  const verdict = previous?.verdicts?.at(-1);
+  if (verdict?.status === 'not_met' && verdict.findings) return `${previous.message ?? ''}\n\nThe last check found:\n\n${verdict.findings}`.trim();
+  return previous?.message;
 }
 
 function continuePrompt(first, reason) {
@@ -351,7 +388,7 @@ function describeUpdate(update) {
 }
 
 // The settings an attempt may change for itself.
-const ATTEMPT_SETTINGS = ['maxRounds', 'model', 'effort', 'options', 'progress'];
+const ATTEMPT_SETTINGS = ['maxRounds', 'model', 'effort', 'options', 'progress', 'verify', 'nativeGoal'];
 
 /**
  * Reads what one attempt at a task needs from the task's folder:
@@ -409,12 +446,15 @@ export async function runTask({
   mcpServers = [],
   // The agent's own plugins (plugins.js).
   plugins,
+  // How long the verifier may take for one check (tests make it short).
+  verifyTimeoutMs = VERIFY_TURN_MS,
   log = (message) => process.stderr.write(`${message}\n`)
 }) {
   const { task, attempt, sessionFile, session: saved, previous, resultFile } = await readAttempt(attemptFile);
   const followUp = typeof attempt.followUp === 'string' && attempt.followUp.trim() ? attempt.followUp.trim() : undefined;
   const kind = attempt.attempt > 1 ? continuationKind(saved, previous) : undefined;
   const attached = task.progress === 'json';
+  const verifyMode = task.verify === 'self' ? 'self' : 'agent';
   const progressEvent = (type, fields = {}) => {
     if (attached) out.write(`${JSON.stringify({ codeflowerTask: true, type, ...fields })}\n`);
   };
@@ -534,6 +574,9 @@ export async function runTask({
   const calls = new Map();
   let nextId = 1;
   let sessionId;
+  // The verifier's sessions, and the session whose turn runs now.
+  const verifierSessions = new Set();
+  let turnSession;
   const pendingUsageReports = [];
   const usageReport = (line) => {
     let report;
@@ -547,7 +590,7 @@ export async function runTask({
       log(`Invalid usage report from ${agentName}: missing sessionId`);
       return;
     }
-    if (sessionId) usage.reported(sessionId, dshTokens(report.usage));
+    if (sessionId) usage.reported(verifierSessions.has(report.sessionId) ? report.sessionId : sessionId, dshTokens(report.usage));
     else pendingUsageReports.push(report);
   };
   if (usageFd) {
@@ -592,17 +635,27 @@ export async function runTask({
     recorder.fromClient(message);
     if (child.stdin.writable) child.stdin.write(`${JSON.stringify(message)}\n`);
   };
-  const call = (method, params) => {
+  // `record: false` keeps a request out of the recorder: a verifier's session
+  // start, which is recorded as a child of the task's session instead.
+  const call = (method, params, { record = true } = {}) => {
     const id = `task-${nextId++}`;
     const reply = new Promise((resolve, reject) => calls.set(id, { resolve, reject }));
-    write({ jsonrpc: '2.0', id, method, params });
+    const message = { jsonrpc: '2.0', id, method, params };
+    if (record) write(message);
+    else if (child.stdin.writable) child.stdin.write(`${JSON.stringify(message)}\n`);
     return Promise.race([reply, agentEnded.then((error) => Promise.reject(error))]);
   };
 
   const answer = (message) => {
     if (message.method === 'session/request_permission') {
-      const option = allowOption(message.params?.options);
       const title = message.params?.toolCall?.title;
+      // The verifier checks; it does not change files, where the agent asks.
+      if (verifierSessions.has(message.params?.sessionId) && rejectsWrite(message.params?.toolCall)) {
+        const refusal = rejectOption(message.params?.options);
+        writeProgress(`  (refused to the check: ${title ?? message.params?.toolCall?.kind})\n`);
+        return refusal ? { outcome: { outcome: 'selected', optionId: refusal.optionId } } : { outcome: { outcome: 'cancelled' } };
+      }
+      const option = allowOption(message.params?.options);
       if (title) writeProgress(`  (allowed: ${title})\n`);
       return option
         ? { outcome: { outcome: 'selected', optionId: option.optionId } }
@@ -654,16 +707,17 @@ export async function runTask({
       return;
     }
     if (message.method === 'session/update') {
-      if (message.params?.sessionId !== sessionId) return;
+      const target = message.params?.sessionId;
+      if (target !== (turnSession ?? sessionId)) return;
       const update = message.params?.update;
       if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
         turnText += update.content.text;
       }
       if (update?.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
-        sessionInfo.settings(sessionId, { configOptions: update.configOptions });
+        sessionInfo.settings(target, { configOptions: update.configOptions });
       }
       if (update?.sessionUpdate === 'usage_update') {
-        usage.update(sessionId, update);
+        usage.update(target, update);
         reportUsage();
       }
       const progress = describeUpdate(update);
@@ -713,41 +767,53 @@ export async function runTask({
   });
 
 
-  // Runs one turn. A cancel, by the signal or for the wrap-up, asks the agent
-  // to stop and waits a little for the turn's end, so the transcript records it.
+  // Runs one turn, in the task's session or a verifier's (`session`). A cancel,
+  // by the signal, for the wrap-up or at `timeoutMs`, asks the agent to stop
+  // and waits a little for the turn's end, so the transcript records it.
   let interruptTurn;
-  const prompt = async (text, phase) => {
+  const prompt = async (text, phase, { session = sessionId, header, timeoutMs } = {}) => {
     turnText = '';
     if (isCancelled()) return { stopReason: 'cancelled', text: '' };
     if (attached) {
       progressEvent('phase', { phase });
     } else {
-      out.write(`\n━━ ${text.split('\n')[0].slice(0, 120)}\n`);
+      out.write(`\n━━ ${header ?? text.split('\n')[0].slice(0, 120)}\n`);
     }
-    sessionInfo.turn(sessionId, true);
-    const turn = call('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+    turnSession = session;
+    sessionInfo.turn(session, true);
+    const turn = call('session/prompt', { sessionId: session, prompt: [{ type: 'text', text }] });
     let timer;
+    let deadline;
+    let timedOut = false;
     const stopped = new Promise((resolve) => {
       interruptTurn = () => {
         interruptTurn = undefined;
-        write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } });
+        write({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: session } });
         timer = setTimeout(resolve, CANCEL_GRACE_MS, { stopReason: 'cancelled' });
       };
     });
+    if (timeoutMs) {
+      deadline = setTimeout(() => {
+        timedOut = true;
+        interruptTurn?.();
+      }, timeoutMs);
+    }
     const onAbort = () => interruptTurn?.();
     signal?.addEventListener('abort', onAbort, { once: true });
     try {
       const done = await Promise.race([turn, stopped]);
       if (done && done.stopReason !== 'cancelled') {
-        usage.turnEnded(sessionId, done);
+        usage.turnEnded(session, done);
         reportUsage();
         refreshLimits();
       }
-      return { stopReason: done?.stopReason ?? null, text: turnText };
+      return { stopReason: done?.stopReason ?? null, text: turnText, timedOut };
     } finally {
       interruptTurn = undefined;
-      sessionInfo.turn(sessionId, false);
+      turnSession = undefined;
+      sessionInfo.turn(session, false);
       clearTimeout(timer);
+      clearTimeout(deadline);
       signal?.removeEventListener('abort', onAbort);
       writeProgress('\n');
     }
@@ -806,24 +872,38 @@ export async function runTask({
     return finish(fields);
   };
   const cancelled = (stopReason) => settle({ status: 'cancelled', ...(stopReason ? { stopReason } : {}) });
+  // Whether this run set the agent's own goal, and the last check's verdict.
+  let goalSet = false;
+  let lastVerdict;
 
-  // Asks the agent whether the task is done and checks its report. The report
-  // is also checked on the last turn, to say how far it got.
+  // The report, if the task wants one: whether it is there and, when
+  // `check`, whether it passes `storyteller check`.
+  const reportState = async (check) => {
+    if (!task.report) return undefined;
+    const report = { path: reportPath(task), exists: await exists(reportPath(task)) };
+    if (report.exists && check) {
+      const checked = await checkReport(report.path, environment);
+      Object.assign(report, { checked: checked.ok, check: checked.output });
+    }
+    return report;
+  };
+
+  // `verify: self`: asks the agent whether the task is done and checks its
+  // report. The report is also checked on the last turn, to say how far it got.
   const evaluate = async (last) => {
     const check = await prompt(STATUS_PROMPT, 'Checking completion');
     if (isCancelled() || check.stopReason === 'cancelled') return { cancelled: true, stopReason: check.stopReason };
     let { status, reason } = parseStatus(check.text);
-    const report = task.report ? { path: reportPath(task), exists: await exists(reportPath(task)) } : undefined;
+    const report = await reportState(false);
     if (status === 'complete' && report && !report.exists) {
       status = 'incomplete';
       reason = `there is no report at ${report.path}`;
     }
     if (report?.exists && (status === 'complete' || status === 'impossible' || last)) {
-      const checked = await checkReport(report.path, environment);
-      Object.assign(report, { checked: checked.ok, check: checked.output });
-      if (status === 'complete' && !checked.ok) {
+      Object.assign(report, await reportState(true));
+      if (status === 'complete' && !report.checked) {
         status = 'incomplete';
-        reason = `storyteller check failed${checked.output ? `: ${checked.output}` : ''}`;
+        reason = `storyteller check failed${report.check ? `: ${report.check}` : ''}`;
       }
     }
     return { status, reason, report };
@@ -838,7 +918,7 @@ export async function runTask({
     // A goal the agent still pursues would send it back to work after the
     // wrap-up's turn, against the wrap-up's "no new work": clear it first
     // where the agent can (a continued session may hold an earlier one).
-    if (agent.goal?.clear) {
+    if (agent.goal?.clear && (goalSet || saved)) {
       const cleared = await prompt(agent.goal.clear, 'Wrapping up');
       if (isCancelled() || cleared.stopReason === 'cancelled') return await cancelled(cleared.stopReason);
     }
@@ -847,9 +927,20 @@ export async function runTask({
     if (work.stopReason !== 'end_turn') {
       return await settle({ status: 'failed', stopReason: work.stopReason, message: `The agent stopped: ${work.stopReason}` });
     }
+    const limit = wrapUp.reason === 'time' ? 'The time limit was near' : wrapUp.reason === 'interrupt' ? 'Interrupted' : `Still not done after ${result.rounds} rounds`;
+    if (verifyMode === 'agent') {
+      // Not checked again: the wrap-up writes up what there is, it does not finish the task.
+      const report = await reportState(true);
+      const missing = lastVerdict?.status === 'not_met' ? firstLine(lastVerdict.findings) : undefined;
+      return await settle({
+        status: 'unmet',
+        stopReason: work.stopReason,
+        message: `${limit}; wrapped up${missing ? `. The last check found: ${missing}` : ', before a check found it done'}`,
+        ...(report ? { report } : {})
+      });
+    }
     const outcome = await evaluate(true);
     if (outcome.cancelled) return await cancelled(outcome.stopReason);
-    const limit = wrapUp.reason === 'time' ? 'The time limit was near' : wrapUp.reason === 'interrupt' ? 'Interrupted' : `Still not done after ${result.rounds} rounds`;
     return await settle({
       status: outcome.status === 'complete' ? 'completed' : 'unmet',
       stopReason: work.stopReason,
@@ -859,7 +950,7 @@ export async function runTask({
   };
 
   try {
-    const initialized = await call('initialize', {
+    const answered = await call('initialize', {
       protocolVersion: 1,
       // A task runs unattended: an agent that tells people from automation
       // (Copilot) hears so from its taskClientCapabilities.
@@ -873,16 +964,20 @@ export async function runTask({
       ),
       clientInfo: { name: 'codeflower-task', version: '1' }
     });
+    // With the agent's own corrections, as windows get it (index.js's adjustResult).
+    const initialized = agent.adjustResult?.(answered) ?? answered;
     sessionInfo.reported(initialized?.agentInfo);
+    const closesSessions = Boolean(initialized?.agentCapabilities?.sessionCapabilities?.close);
     const systemPrompt = Boolean(initialized?.agentCapabilities?.sessionCapabilities?.systemPrompt);
     const mcp = mcpServersFor(mcpServers, initialized, { path: agentEnvironment(environment, agent.env).PATH, workspace });
     if (mcp.skipped.length) log(`MCP servers left out for ${agent.label}: ${describeLeftOut(mcp.skipped)}`);
+    agent.useMcpServers?.(mcp.servers);
     // A session start that fails on an MCP server (dsh) is tried again without
     // it, as the bridge does for chats.
-    const startSession = async (method, params) => {
+    const startSession = async (method, params, options) => {
       for (;;) {
         try {
-          return await call(method, { ...params, mcpServers: mcp.servers });
+          return await call(method, { ...params, mcpServers: mcp.servers }, options);
         } catch (error) {
           const failed = failedMcpServers(error, mcp.servers);
           if (!failed.length) throw error;
@@ -955,29 +1050,36 @@ export async function runTask({
     reportUsage();
     refreshLimits();
 
-    // The model first: it can change which efforts there are.
+    // The model first: it can change which efforts there are. An error names
+    // the setting the agent does not offer.
     const wanted = requestedSettings(task);
-    let configOptions = session.configOptions ?? [];
-    for (const want of wanted) {
-      const option = configOptions.find((candidate) =>
-        want.id ? candidate.id === want.id : candidate.category === want.category
-      );
-      if (!option) {
-        const what = want.id
-          ? `setting ${want.id} (it has ${configOptions.map((candidate) => candidate.id).join(', ') || 'none'})`
-          : want.category === 'model'
-            ? 'model choice'
-            : 'effort setting';
-        return await settle({ status: 'failed', message: `${want.flag}: ${agent.label} has no ${what}` });
+    const applySettings = async (target, options) => {
+      let configOptions = options ?? [];
+      for (const want of wanted) {
+        const option = configOptions.find((candidate) =>
+          want.id ? candidate.id === want.id : candidate.category === want.category
+        );
+        if (!option) {
+          const what = want.id
+            ? `setting ${want.id} (it has ${configOptions.map((candidate) => candidate.id).join(', ') || 'none'})`
+            : want.category === 'model'
+              ? 'model choice'
+              : 'effort setting';
+          return { error: `${want.flag}: ${agent.label} has no ${what}` };
+        }
+        const choice = findChoice(option, want.value);
+        if (!choice) {
+          const offered = choices(option).map((candidate) => valueName(candidate.value)).join(', ');
+          return { error: `${want.flag} ${want.value}: ${agent.label} offers ${offered}` };
+        }
+        const updated = await call('session/set_config_option', { sessionId: target, configId: option.id, value: choice.value });
+        configOptions = updated?.configOptions ?? configOptions;
       }
-      const choice = findChoice(option, want.value);
-      if (!choice) {
-        const offered = choices(option).map((candidate) => valueName(candidate.value)).join(', ');
-        return await settle({ status: 'failed', message: `${want.flag} ${want.value}: ${agent.label} offers ${offered}` });
-      }
-      const updated = await call('session/set_config_option', { sessionId, configId: option.id, value: choice.value });
-      configOptions = updated?.configOptions ?? configOptions;
-    }
+      return { configOptions };
+    };
+    const applied = await applySettings(sessionId, session.configOptions);
+    if (applied.error) return await settle({ status: 'failed', message: applied.error });
+    const { configOptions } = applied;
     sessionInfo.settings(sessionId, { configOptions, models: session.models });
     result.settings = currentSettings(
       configOptions,
@@ -987,18 +1089,25 @@ export async function runTask({
     if (attached) progressEvent('settings', { settings: result.settings });
     else if (described) out.write(`${described}\n`);
 
+    // The agent's own goal only when asked for: the runner's loop is the same for every agent.
+    if (task.nativeGoal && !agent.goal) {
+      return await settle({ status: 'failed', message: `--native-goal: ${agent.label} has no /goal command` });
+    }
+    const goal = task.nativeGoal ? agent.goal : undefined;
+
     // A continued session is told why it continues; later rounds go back to the
     // goal, which is the follow-up when there is one.
     let first;
     let next;
     if (saved) {
-      first = firstPrompt(followUp ? { ...task, task: followUp } : task, { goal: agent.goal, instructions, systemPrompt: true });
-      next = continuationPrompt(templates.continue, { kind, task, followUp, message: previous?.message, instructions });
+      first = firstPrompt(followUp ? { ...task, task: followUp } : task, { goal, instructions, systemPrompt: true });
+      next = continuationPrompt(templates.continue, { kind, task, followUp, message: previousMessage(previous), instructions });
     } else {
       const asked = followUp ? { ...task, task: `${task.task.trim()}\n\n# Follow-up request from the user\n\n${followUp}` } : task;
-      first = firstPrompt(asked, { goal: agent.goal, instructions, systemPrompt });
+      first = firstPrompt(asked, { goal, instructions, systemPrompt });
       next = first.text;
-      if (agent.goal && !first.goal) log('The task is too long for a goal; it runs as a plain prompt.');
+      goalSet = first.goal;
+      if (goal && !first.goal) log('The task is too long for a goal; it runs as a plain prompt.');
     }
     if (kind) {
       if (attached) progressEvent('continuation', { kind, followUp: Boolean(followUp) });
@@ -1013,6 +1122,121 @@ export async function runTask({
     }
 
     const rounds = Number.isInteger(task.maxRounds) && task.maxRounds > 0 ? task.maxRounds : DEFAULT_ROUNDS;
+    const folders = watchedFolders(task);
+
+    // One check by a fresh session of the agent: its text, its session's key,
+    // or why it has none. Recorded as a child of the task's session.
+    const runVerifier = async (round, brief) => {
+      let verifier;
+      try {
+        verifier = await startSession(
+          'session/new',
+          { cwd: workspace, ...(Object.keys(sessionMeta).length ? { _meta: sessionMeta } : {}) },
+          { record: false }
+        );
+      } catch (error) {
+        return { error: `${agent.label} could not start a session for the check: ${error.message}` };
+      }
+      const id = verifier.sessionId;
+      verifierSessions.add(id);
+      const key = sessionKey(agentName, id);
+      const startedAt = new Date().toISOString();
+      const summary = (fields) => ({
+        sessionId: id,
+        parentId: sessionId,
+        key,
+        parentKey: sessionKey(agentName, sessionId),
+        title: `Check after round ${round}`,
+        description: 'Checks whether the task is done',
+        startedAt,
+        ...fields
+      });
+      await recorder.openChild(id, sessionId);
+      void recorder.setSubagent(id, summary({ state: 'running' }));
+      usage.opened(id);
+      const settings = await applySettings(id, verifier.configOptions);
+      if (settings.error) log(`The check runs without the task's settings: ${settings.error}`);
+      sessionInfo.settings(id, { configOptions: settings.configOptions ?? verifier.configOptions ?? [], models: verifier.models });
+      const phase = `Round ${round}/${rounds} · checking`;
+      let answer = await prompt(brief, phase, { session: id, header: `checking the work of round ${round}`, timeoutMs: verifyTimeoutMs });
+      if (answer.stopReason === 'end_turn' && parseVerdict(answer.text).status === 'unknown') {
+        const reminder = await prompt(VERDICT_REMINDER, phase, { session: id, header: 'asking the check for its verdict', timeoutMs: verifyTimeoutMs });
+        answer = { ...reminder, text: `${answer.text}\n${reminder.text}` };
+      }
+      void recorder.setSubagent(
+        id,
+        summary({ state: answer.stopReason === 'end_turn' ? 'completed' : 'cancelled', endedAt: new Date().toISOString(), lastMessage: answer.text.slice(-500) })
+      );
+      // Done with: where the agent can, it lets go of the session's resources.
+      if (closesSessions && !isCancelled()) {
+        let timer;
+        await Promise.race([
+          call('session/close', { sessionId: id }).catch(() => {}),
+          new Promise((resolve) => (timer = setTimeout(resolve, 5000)))
+        ]);
+        clearTimeout(timer);
+      }
+      return { ...answer, sessionKey: key };
+    };
+
+    // `verify: agent`: the report first, then the verifier, whose changes to
+    // the watched folders make its verdict count for nothing.
+    const verify = async (round, work) => {
+      const claim = impossibleClaim(work.text);
+      const report = await reportState(true);
+      const verdict = { round, ...(claim ? { claim } : {}), ...(report ? { report } : {}) };
+      if (!claim && report && (!report.exists || !report.checked)) {
+        return { ...verdict, status: 'not_met', by: 'report', findings: describeReport(report) };
+      }
+      const brief = verifyBrief(templates.verify, renderTemplate, {
+        task,
+        followUp,
+        lastMessage: work.text,
+        progress: await readProgress(workspace),
+        listing: await listFolder(task.output),
+        report: describeReport(report),
+        previous: lastVerdict?.status === 'not_met' ? lastVerdict.findings : undefined,
+        folders
+      });
+      const tries = [];
+      for (;;) {
+        const before = await snapshot(folders);
+        const answer = await runVerifier(round, brief);
+        if (answer.error) return { ...verdict, status: 'not_met', by: 'error', findings: '', error: answer.error };
+        if (isCancelled() || (answer.stopReason === 'cancelled' && !answer.timedOut)) {
+          return { cancelled: true, stopReason: answer.stopReason };
+        }
+        const changed = changedPaths(before, await snapshot(folders));
+        tries.push(answer.sessionKey);
+        if (changed.length) {
+          log(`The check changed ${changed.length} file(s): ${changed.slice(0, 5).join(', ')}`);
+          writeProgress(`  (the check changed files, so it does not count: ${changed.slice(0, 3).join(', ')}${changed.length > 3 ? ', …' : ''})\n`);
+          if (tries.length < 2) continue;
+          return {
+            ...verdict,
+            status: 'not_met',
+            by: 'changed',
+            sessionKeys: tries,
+            changed,
+            findings: [
+              'The check could not be completed: it changed these files, which it must not. Make sure they are as they should be:',
+              ...changed.map((path) => `- ${path}`)
+            ].join('\n')
+          };
+        }
+        const parsed = answer.timedOut ? { status: 'unknown', findings: '' } : parseVerdict(answer.text);
+        const record = { ...verdict, sessionKeys: tries, by: 'verifier', ...(answer.timedOut ? { timedOut: true } : {}) };
+        if (parsed.status === 'impossible' && claim) return { ...record, status: 'impossible', findings: parsed.findings };
+        if (parsed.status === 'met') {
+          // A task that said it was impossible still needs its report.
+          if (report && (!report.exists || !report.checked)) return { ...record, status: 'not_met', findings: describeReport(report) };
+          return { ...record, status: 'met', findings: parsed.findings };
+        }
+        if (parsed.status === 'unknown') return { ...record, status: 'not_met', unparsed: true, findings: '' };
+        return { ...record, status: 'not_met', findings: parsed.findings };
+      }
+    };
+
     for (let round = 1; ; round += 1) {
       if (wrapUp) return await wrapUpAndSettle(wrapUp.reason);
       result.rounds = round;
@@ -1023,18 +1247,42 @@ export async function runTask({
         return await settle({ status: 'failed', stopReason: work.stopReason, message: `The agent stopped: ${work.stopReason}` });
       }
 
-      const outcome = await evaluate(round >= rounds);
-      if (isCancelled()) return await cancelled(outcome.stopReason);
-      if (outcome.cancelled) return await (wrapUp ? wrapUpAndSettle(wrapUp.reason) : cancelled(outcome.stopReason));
-      const { status, reason, report } = outcome;
-      if (status === 'complete' || status === 'impossible') {
-        return await settle({ status: status === 'complete' ? 'completed' : 'unmet', stopReason: work.stopReason, message: reason, ...(report ? { report } : {}) });
+      if (verifyMode === 'self') {
+        const outcome = await evaluate(round >= rounds);
+        if (isCancelled()) return await cancelled(outcome.stopReason);
+        if (outcome.cancelled) return await (wrapUp ? wrapUpAndSettle(wrapUp.reason) : cancelled(outcome.stopReason));
+        const { status, reason, report } = outcome;
+        if (status === 'complete' || status === 'impossible') {
+          return await settle({ status: status === 'complete' ? 'completed' : 'unmet', stopReason: work.stopReason, message: reason, ...(report ? { report } : {}) });
+        }
+        if (round >= rounds) return await wrapUpAndSettle('rounds');
+        if (wrapUp) return await wrapUpAndSettle(wrapUp.reason);
+        if (attached) progressEvent('round', { round: round + 1, maxRounds: rounds, reason });
+        else out.write(`\n━━ not done yet (${reason}); round ${round + 1} of ${rounds}\n`);
+        next = continuePrompt(first, reason);
+        continue;
       }
+
+      const verdict = await verify(round, work);
+      if (isCancelled()) return await cancelled(verdict.stopReason);
+      if (verdict.cancelled) return await (wrapUp ? wrapUpAndSettle(wrapUp.reason) : cancelled(verdict.stopReason));
+      const { report, ...recorded } = verdict;
+      (result.verdicts ??= []).push(recorded);
+      lastVerdict = verdict;
+      if (verdict.error) log(verdict.error);
+      if (verdict.status === 'met' || verdict.status === 'impossible') {
+        const message =
+          verdict.status === 'met'
+            ? firstLine(verdict.findings) || 'The check found the task done.'
+            : verdict.claim;
+        return await settle({ status: verdict.status === 'met' ? 'completed' : 'unmet', stopReason: work.stopReason, message, ...(report ? { report } : {}) });
+      }
+      const reason = verdict.error ?? (firstLine(verdict.findings) || 'the check did not say what is missing');
       if (round >= rounds) return await wrapUpAndSettle('rounds');
       if (wrapUp) return await wrapUpAndSettle(wrapUp.reason);
       if (attached) progressEvent('round', { round: round + 1, maxRounds: rounds, reason });
       else out.write(`\n━━ not done yet (${reason}); round ${round + 1} of ${rounds}\n`);
-      next = continuePrompt(first, reason);
+      next = verdict.findings ? feedbackPrompt(verdict, round) : continuePrompt({ goal: false }, verdict.error ? undefined : reason);
     }
   } catch (error) {
     return await settle({ status: isCancelled() ? 'cancelled' : 'failed', message: error.message });
