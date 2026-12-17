@@ -17,6 +17,7 @@ test('readVersions reports the app, image, page, storyteller and agents', async 
   await writeJson(join(modules, '@anthropic-ai/claude-agent-sdk/package.json'), { version: '0.3.310', claudeCodeVersion: '2.1.310' });
   await writeJson(join(modules, '@openai/codex/package.json'), { version: '0.164.0' });
   await writeJson(join(modules, 'opencode-linux-arm64/package.json'), { version: '1.19.5' });
+  await writeJson(join(modules, '@earendil-works/pi-coding-agent/package.json'), { version: '1.10.0' });
   await writeJson(join(root, 'page/version.json'), { ui: '0.33.0' });
   // Antigravity, which the app downloads, beside a VERSION file it writes.
   await mkdir(join(root, 'agents/antigravity'), { recursive: true });
@@ -42,7 +43,7 @@ test('readVersions reports the app, image, page, storyteller and agents', async 
     page: '0.33.0',
     storyteller: '0.6.3',
     // Claude Code's own release, not the SDK's; dsh is not installed.
-    agents: { claude: '2.1.310', codex: '0.164.0', opencode: '1.19.5', antigravity: '1.5.30' }
+    agents: { claude: '2.1.310', codex: '0.164.0', opencode: '1.19.5', antigravity: '1.5.30', pi: '1.10.0' }
   });
 });
 

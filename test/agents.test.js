@@ -252,6 +252,50 @@ test("dsh: its lockfile's packages for this platform, each checked, without what
   assert.deepEqual(readdirSync(join(store, 'dsh')), []);
 });
 
+test("Pi: its lockfile with npm, whose bundled packages come inside npm's tarball; only this system's terminal build", async (t) => {
+  const { directory, store, manifest } = setup(t, { pi: { name: 'Pi', version: '1.10.0', lockfile: 'pi-lock.json' } });
+  const packs = {
+    pi: tarball(directory, { 'package.json': '{"name":"@earendil-works/pi-coding-agent"}', 'dist/cli.js': 'x', 'dist/cli.js.map': '{}' }),
+    tui: tarball(directory, {
+      'package.json': '{}',
+      'native/linux/prebuilds/linux-arm64/x.node': 'x',
+      'native/linux/prebuilds/linux-x64/x.node': 'x',
+      'native/darwin/prebuilds/darwin-arm64/x.node': 'x'
+    }),
+    npm: tarball(directory, { 'package.json': '{"name":"npm"}', 'bin/npm-cli.js': 'x', 'node_modules/abbrev/package.json': '{"name":"abbrev"}' })
+  };
+  const files = Object.fromEntries(Object.entries(packs).map(([key, data]) => [`/t/${key}.tgz`, data]));
+  const base = await registry(t, {}, files);
+  const entry = (key, extra = {}) => ({
+    version: '1.0.0',
+    resolved: `https://registry.npmjs.org/t/${key}.tgz`,
+    integrity: `sha512-${createHash('sha512').update(packs[key]).digest('base64')}`,
+    ...extra
+  });
+  const lock = {
+    lockfileVersion: 3,
+    packages: {
+      '': { name: 'codeflower-agent-pi' },
+      'node_modules/@earendil-works/pi-coding-agent': entry('pi', { bin: { pi: 'dist/cli.js' } }),
+      'node_modules/@earendil-works/pi-tui': entry('tui'),
+      'node_modules/npm': entry('npm'),
+      // No tarball of its own: it is inside npm's.
+      'node_modules/npm/node_modules/abbrev': { version: '1.0.0', inBundle: true }
+    }
+  };
+  writeFileSync(join(directory, 'pi-lock.json'), JSON.stringify(lock));
+  const result = await run(['install', 'pi'], { CODEFLOWER_AGENTS_MANIFEST: manifest, CODEFLOWER_NPM_REGISTRY: base });
+  assert.equal(result.code, 0, result.stderr);
+  const modules = join(store, 'pi', '1.10.0-linux-arm64', 'node_modules');
+  assert.ok(existsSync(join(modules, '@earendil-works/pi-coding-agent/dist/cli.js')));
+  assert.ok(!existsSync(join(modules, '@earendil-works/pi-coding-agent/dist/cli.js.map')));
+  assert.ok(existsSync(join(modules, 'npm/node_modules/abbrev/package.json')));
+  assert.ok(existsSync(join(modules, '@earendil-works/pi-tui/native/linux/prebuilds/linux-arm64/x.node')));
+  for (const left of ['native/linux/prebuilds/linux-x64', 'native/darwin']) {
+    assert.ok(!existsSync(join(modules, '@earendil-works/pi-tui', left)), `${left} is left out`);
+  }
+});
+
 test('a dropped download is tried again', async (t) => {
   const { directory, store, manifest } = setup(t, { opencode: { name: 'OpenCode', version: '1.0.0' } });
   const data = tarball(directory, { 'bin/opencode': '#!/bin/sh\n' });

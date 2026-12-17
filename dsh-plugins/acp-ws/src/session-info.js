@@ -4,7 +4,7 @@ import { writeJsonAtomically } from './sessions.js';
 // What each chat runs as, for the scripts the agent runs: storyteller names the
 // agent and model in a report's header from <directory>/<sessionId>.json. The
 // agents export the session id to their commands (CLAUDE_CODE_SESSION_ID,
-// CODEX_THREAD_ID, ANTIGRAVITY_CONVERSATION_ID, COPILOT_AGENT_SESSION_ID); for one that does not, `turn` tells the chat whose turn is
+// CODEX_THREAD_ID, ANTIGRAVITY_CONVERSATION_ID, COPILOT_AGENT_SESSION_ID, PI_SESSION_ID); for one that does not, `turn` tells the chat whose turn is
 // running. Only names leave the bridge here, never what the chats say.
 
 const SAFE_ID = /^[A-Za-z0-9._-]{1,128}$/;

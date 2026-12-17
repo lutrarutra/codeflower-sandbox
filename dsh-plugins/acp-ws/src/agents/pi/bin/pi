@@ -1,0 +1,4 @@
+#!/bin/sh
+# `pi` in the commands a pi chat runs (first on its PATH), e.g. `pi install`
+# when the user asks it for a package: the same pi as the chat's.
+exec "$(dirname "$0")/../launch.sh" "$@"

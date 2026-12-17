@@ -138,7 +138,7 @@ function numbers(args, list, what) {
 // (resolveChat): for OpenCode and DeepSeek Harness, which export none, and subagents.
 let chat = {
   agent: process.env.CODEFLOWER_AGENT_NAME || undefined,
-  sessionId: process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.COPILOT_AGENT_SESSION_ID || undefined
+  sessionId: process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.COPILOT_AGENT_SESSION_ID || process.env.PI_SESSION_ID || undefined
 };
 
 // Asks the worker which chat or subagent runs this command. Without a worker

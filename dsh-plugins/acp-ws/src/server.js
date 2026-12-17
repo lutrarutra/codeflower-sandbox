@@ -2979,6 +2979,8 @@ export async function startBridge(options) {
           const chosen = mcpServersFor(mcpServers, result, { path: agentEnvironment(environment, agent.env).PATH, workspace });
           host.mcpServers = chosen.servers;
           host.mcpSkipped = chosen.skipped;
+          // An agent whose adapter does not pass a session's servers on takes them itself (pi).
+          agent.useMcpServers?.(chosen.servers);
           if (chosen.skipped.length) log(`MCP servers left out for ${agent.label ?? agentName}: ${describeLeftOut(chosen.skipped)}`);
         }
         request.initialized(message.error ? undefined : result);
@@ -3007,6 +3009,21 @@ export async function startBridge(options) {
           request.settled = settleSettings(host, request, sessionId, state).catch((error) =>
             log(`Could not set the settings of ${sessionKey(agentName, sessionId)}: ${error.message}`)
           );
+          // What the agent's index.js does once a chat has started or opened
+          // again (sessionStarted), e.g. pi's question whether to trust the
+          // workspace's own settings, asked in the chat (askUser).
+          if (agent.sessionStarted && typeof params?.cwd === 'string') {
+            const cwd = params.cwd;
+            void request.settled
+              .then(() =>
+                agent.sessionStarted({
+                  sessionId,
+                  cwd,
+                  ask: (question) => runtimes.get(agentName)?.askUser(sessionId, question) ?? Promise.resolve(undefined)
+                })
+              )
+              .catch((error) => log(`${agent.label ?? agentName} after ${sessionKey(agentName, sessionId)} started: ${error.message}`));
+          }
           if (allClients.has(request.client)) {
             void request.settled
               // With the settings it has now.

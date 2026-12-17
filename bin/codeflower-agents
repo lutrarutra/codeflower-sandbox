@@ -1,6 +1,6 @@
 #!/usr/local/bin/node
 // Installs the agents this image runs but does not contain: DeepSeek Harness
-// (dsh), Claude Code, Codex, OpenCode, Copilot and Antigravity. The image
+// (dsh), Claude Code, Codex, OpenCode, Copilot, Antigravity and Pi. The image
 // pins each one's version in /opt/codeflower/agents.json; an agent is
 // installed into the agent store, /opt/codeflower/agent-store/<id>/<version>-<platform>/,
 // where the image's links to it point. The code flower app runs this in a
@@ -26,7 +26,7 @@ Install in a chat window). With plain Docker, mount a volume at the store:
   docker run --rm -v codeflower-agents:/opt/codeflower/agent-store IMAGE codeflower-agents install codex
   docker run -it  -v codeflower-agents:/opt/codeflower/agent-store IMAGE ...
 
-Agents: dsh, claude, codex, opencode, copilot, antigravity (or all).
+Agents: dsh, claude, codex, opencode, copilot, antigravity, pi (or all).
 
   --store DIR   install into DIR instead
   --progress    report as lines for a program: progress ID BYTES TOTAL,
@@ -105,6 +105,10 @@ function recipe(manifest, id) {
       // Hundreds of packages: those of the lockfile the image carries, as
       // npm ci would install them, but for what the bridge never loads.
       return { lockfile: resolve(dirname(MANIFEST), manifest.agents[id].lockfile ?? ''), skip: DSH_SKIP, finish: finishDsh };
+    case 'pi':
+      // Pi and the npm its `pi install` runs (the image has none), from the
+      // lockfile the image carries.
+      return { lockfile: resolve(dirname(MANIFEST), manifest.agents[id].lockfile ?? ''), finish: finishPi };
     default:
       return undefined;
   }
@@ -131,15 +135,35 @@ async function finishDsh(folder, manifest) {
   for (const build of await readdir(ptyBuilds).catch(() => [])) {
     if (build !== `linux-${arch}`) await rm(join(ptyBuilds, build), { recursive: true, force: true });
   }
-  const prune = async (directory) => {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      const path = join(directory, entry.name);
-      if (entry.isDirectory()) await prune(path);
-      else if (/\.(map|d\.ts|d\.mts|d\.cts)$/.test(entry.name)) await rm(path, { force: true });
-    }
-  };
-  await prune(modules);
+  await pruneTypes(modules);
   if (!existsSync(join(modules, '@deepseek-ai/dsh/package.json'))) throw new Error('the lockfile did not install @deepseek-ai/dsh');
+}
+
+// Pi's terminal UI carries native builds for every system: only this one's
+// stays. Source maps and type declarations go, as for dsh.
+async function finishPi(folder, manifest) {
+  const modules = join(folder, 'node_modules');
+  const arch = npmPlatform(manifest).replace(/^linux-/, '');
+  const native = join(modules, '@earendil-works/pi-tui/native');
+  for (const system of await readdir(native).catch(() => [])) {
+    if (system !== 'linux') await rm(join(native, system), { recursive: true, force: true });
+  }
+  const builds = join(native, 'linux/prebuilds');
+  for (const build of await readdir(builds).catch(() => [])) {
+    if (build !== `linux-${arch}`) await rm(join(builds, build), { recursive: true, force: true });
+  }
+  await pruneTypes(modules);
+  for (const required of ['@earendil-works/pi-coding-agent/package.json', 'npm/bin/npm-cli.js']) {
+    if (!existsSync(join(modules, required))) throw new Error(`the lockfile did not install ${required}`);
+  }
+}
+
+async function pruneTypes(directory) {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) await pruneTypes(path);
+    else if (/\.(map|d\.ts|d\.mts|d\.cts)$/.test(entry.name)) await rm(path, { force: true });
+  }
 }
 
 // Whether a lockfile entry's os, cpu and libc fit this platform, as npm
@@ -168,7 +192,8 @@ async function lockedPackages(lockfile, manifest, skip = []) {
       .some((segment) => skip.some((pattern) => pattern.test(segment)));
   const packages = [];
   for (const [path, entry] of Object.entries(lock.packages ?? {})) {
-    if (!path.startsWith('node_modules/') || entry.dev || entry.link || entry.extraneous) continue;
+    // A bundled dependency (npm's own) comes inside its parent's tarball.
+    if (!path.startsWith('node_modules/') || entry.dev || entry.link || entry.extraneous || entry.inBundle) continue;
     if (!fits(entry.os, 'linux') || !fits(entry.cpu, arch) || !fits(entry.libc, 'glibc')) continue;
     if (skipped(path)) continue;
     if (!entry.resolved || !/^sha512-/.test(entry.integrity ?? '')) throw new Error(`${name(path)}: the lockfile has no tarball with a sha512 integrity`);

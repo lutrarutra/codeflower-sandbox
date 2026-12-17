@@ -17,6 +17,7 @@ function setup(t, env = {}) {
     CODEX_THREAD_ID: _codex,
     ANTIGRAVITY_CONVERSATION_ID: _antigravity,
     COPILOT_AGENT_SESSION_ID: _copilot,
+    PI_SESSION_ID: _pi,
     CODEFLOWER_ROOTS_DIR: _roots,
     ...inherited
   } = process.env;

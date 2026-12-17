@@ -70,7 +70,7 @@ function request(body) {
           // The words the bridge finds this command by among the running ones (callingChat).
           args: process.argv.slice(2).filter((arg) => /^[A-Za-z0-9._-]{1,100}$/.test(arg) && !arg.startsWith('-')).slice(0, 3),
           agent: process.env.CODEFLOWER_AGENT_NAME,
-          sessionId: process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.COPILOT_AGENT_SESSION_ID || undefined
+          sessionId: process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || process.env.ANTIGRAVITY_CONVERSATION_ID || process.env.COPILOT_AGENT_SESSION_ID || process.env.PI_SESSION_ID || undefined
         })}\n`
       )
     );

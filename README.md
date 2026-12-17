@@ -23,7 +23,7 @@
 The container image a code flower worker runs: the tools agents use to work on your data, the bridge
 that connects VS Code and the browser to them over one authenticated WebSocket, and the installer of the
 agents themselves, none of which is in the image. DeepSeek Harness (dsh), Claude Code, Codex, OpenCode,
-Antigravity and GitHub Copilot are each downloaded, unmodified, from their publishers by `codeflower-agents` into an
+Antigravity, GitHub Copilot and Pi are each downloaded, unmodified, from their publishers by `codeflower-agents` into an
 agents folder outside the image, which keeps the image small and each agent under its own terms. The image
 pins the version of each (`/opt/codeflower/agents.json`, and the labels `codeflower.agent.<id>`), and
 its paths to them are links into `/opt/codeflower/agent-store`, where the app mounts the folder read-only.

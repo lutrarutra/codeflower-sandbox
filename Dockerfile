@@ -12,6 +12,10 @@ ARG CLAUDE_AGENT_SDK_VERSION=0.3.341
 # DeepSeek Harness: the version agents/dsh/package-lock.json pins; that
 # lockfile is in the image, and codeflower-agents installs its packages.
 ARG DSH_VERSION=0.2.2-rc.5
+# Pi: the version agents/pi/package-lock.json pins, with the npm its
+# `pi install` runs; installed like dsh's. Its ACP adapter, pi-acp, is in
+# package.json.
+ARG PI_VERSION=1.10.0
 # Codex, OpenCode and GitHub Copilot CLI: the versions package-lock.json pins
 # (the build checks those too; npm installs them for the build only).
 ARG CODEX_VERSION=0.177.4
@@ -33,17 +37,20 @@ ARG CLAUDE_AGENT_SDK_VERSION
 ARG CODEX_VERSION
 ARG OPENCODE_VERSION
 ARG COPILOT_VERSION
+ARG PI_VERSION
 
 # Harness runtimes: the Claude Code and Codex ACP adapters and Codex's
 # launcher. Exact versions are pinned in package.json; dsh's in its own.
 WORKDIR /opt/codeflower/runtime
 COPY package.json package-lock.json ./
 COPY agents/dsh/package-lock.json /tmp/dsh-lock.json
+COPY agents/pi/package-lock.json /tmp/pi-lock.json
 RUN pinned() { \
       locked=$(node -p "require('${4:-./package-lock.json}').packages['node_modules/$1'].version"); \
       if [ "$locked" != "$2" ]; then echo "package-lock.json has $1 $locked: set $3 to it" >&2; exit 1; fi; \
     } \
     && pinned @deepseek-ai/dsh "$DSH_VERSION" DSH_VERSION /tmp/dsh-lock.json \
+    && pinned @earendil-works/pi-coding-agent "$PI_VERSION" PI_VERSION /tmp/pi-lock.json \
     && pinned @anthropic-ai/claude-agent-sdk "$CLAUDE_AGENT_SDK_VERSION" CLAUDE_AGENT_SDK_VERSION \
     && pinned @openai/codex "$CODEX_VERSION" CODEX_VERSION \
     && pinned opencode-linux-arm64 "$OPENCODE_VERSION" OPENCODE_VERSION \
@@ -68,6 +75,9 @@ RUN npm ci --omit=dev --no-audit --no-fund \
     && mkdir -p @deepseek-ai \
     && ln -s "$S/dsh/$DSH_VERSION-$P/node_modules/@deepseek-ai/dsh" @deepseek-ai/dsh \
     && ln -sf ../@deepseek-ai/dsh/lib/bin.js .bin/dsh \
+    && mkdir -p @earendil-works \
+    && ln -s "$S/pi/$PI_VERSION-$P/node_modules/@earendil-works/pi-coding-agent" @earendil-works/pi-coding-agent \
+    && ln -s "$S/pi/$PI_VERSION-$P/node_modules/npm" /opt/codeflower/runtime/pi-npm \
     && rm -rf @anthropic-ai/claude-agent-sdk @anthropic-ai/claude-agent-sdk-* @openai/codex-linux-* opencode-linux-* @github/copilot-linux-* \
     && ln -s "$S/claude/$CLAUDE_AGENT_SDK_VERSION-$P/sdk" @anthropic-ai/claude-agent-sdk \
     && ln -s "$S/codex/$CODEX_VERSION-$P/package" "@openai/codex-$N" \
@@ -154,7 +164,8 @@ LABEL codeflower.agent-store=1 \
       codeflower.agent.codex=$CODEX_VERSION \
       codeflower.agent.opencode=$OPENCODE_VERSION \
       codeflower.agent.copilot=$COPILOT_VERSION \
-      codeflower.agent.antigravity=$ANTIGRAVITY_VERSION
+      codeflower.agent.antigravity=$ANTIGRAVITY_VERSION \
+      codeflower.agent.pi=$PI_VERSION
 # The image runs batch jobs (job.sh) and has codeflower-job, which the app checks before it offers jobs.
 LABEL codeflower.jobs=1
 # The bridge takes CODEFLOWER_KEY_PROXY: the app keeps the agents' API keys and adds them to their requests.
@@ -357,6 +368,8 @@ COPY licenses /opt/codeflower/licenses
 COPY dsh-plugins/usage /opt/codeflower/dsh-usage
 # The lockfile of dsh's packages, which codeflower-agents installs.
 COPY agents/dsh/package.json agents/dsh/package-lock.json /opt/codeflower/agent-locks/dsh/
+# And Pi's, with npm.
+COPY agents/pi/package.json agents/pi/package-lock.json /opt/codeflower/agent-locks/pi/
 
 # Bind targets must exist in the image on Apptainer installs without underlay.
 # The user's folders are mounted one level below /data/{input,output,code,skills},
@@ -380,7 +393,7 @@ RUN mkdir -p /codeflower-state /codeflower-net /data/input /data/output /data/co
          linux-arm64) ANTIGRAVITY_URL=$ANTIGRAVITY_URL_ARM64 ANTIGRAVITY_SHA512=$ANTIGRAVITY_SHA512_ARM64 ;; \
          *) echo "No agents for $P" >&2; exit 1 ;; \
        esac \
-    && P=$P DSH_VERSION=$DSH_VERSION ANTIGRAVITY_URL=$ANTIGRAVITY_URL ANTIGRAVITY_SHA512=$ANTIGRAVITY_SHA512 node -e ' \
+    && P=$P DSH_VERSION=$DSH_VERSION PI_VERSION=$PI_VERSION ANTIGRAVITY_URL=$ANTIGRAVITY_URL ANTIGRAVITY_SHA512=$ANTIGRAVITY_SHA512 node -e ' \
          const e = process.env; \
          const agents = { \
            dsh: { name: "DeepSeek Harness", version: e.DSH_VERSION, lockfile: "agent-locks/dsh/package-lock.json" }, \
@@ -388,7 +401,8 @@ RUN mkdir -p /codeflower-state /codeflower-net /data/input /data/output /data/co
            codex: { name: "Codex", version: e.CODEX_VERSION }, \
            opencode: { name: "OpenCode", version: e.OPENCODE_VERSION }, \
            copilot: { name: "Copilot", version: e.COPILOT_VERSION }, \
-           antigravity: { name: "Antigravity", version: e.ANTIGRAVITY_VERSION, url: e.ANTIGRAVITY_URL, sha512: e.ANTIGRAVITY_SHA512 } \
+           antigravity: { name: "Antigravity", version: e.ANTIGRAVITY_VERSION, url: e.ANTIGRAVITY_URL, sha512: e.ANTIGRAVITY_SHA512 }, \
+           pi: { name: "Pi", version: e.PI_VERSION, lockfile: "agent-locks/pi/package-lock.json" } \
          }; \
          for (const [id, agent] of Object.entries(agents)) if (!agent.version) throw new Error(`no version for ${id}`); \
          process.stdout.write(JSON.stringify({ platform: e.P, store: "/opt/codeflower/agent-store", agents }, null, 2) + "\n"); \

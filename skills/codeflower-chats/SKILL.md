@@ -5,7 +5,7 @@ description: Work with the project's other chats through codeflower-chat - read 
 
 # Other chats: read, fork, start, coordinate
 
-Every chat of this project, with every agent (Claude Code, Codex, OpenCode, DeepSeek Harness, Antigravity, Copilot), is
+Every chat of this project, with every agent (Claude Code, Codex, OpenCode, DeepSeek Harness, Antigravity, Copilot, Pi), is
 recorded in the sandbox. `codeflower-chat` reads them, and forks or starts chats. The user sees
 every chat in the chat list, and allows each chat you fork or start: a prompt appears in this chat,
 and the command waits for the answer.
@@ -40,7 +40,7 @@ A fork is a copy of a chat to go another way from, while the original stays as i
 ## Starting a chat
 
 - `codeflower-chat new --title "Review the QC" "Review qc.ipynb: …"` starts a chat with this chat's
-  agent. Add `--agent codex` (or `claude`, `opencode`, `dsh`, `antigravity`, `copilot`) for another agent. Use `-` instead of
+  agent. Add `--agent codex` (or `claude`, `opencode`, `dsh`, `antigravity`, `copilot`, `pi`) for another agent. Use `-` instead of
   the message to read a long one from stdin.
 - The new chat knows nothing of this one. Its first message must stand on its own: say what to do,
   where the files are, what is done already, and what to deliver. If the project keeps a Roots
@@ -59,7 +59,7 @@ Several chats, with different agents, may work in this workspace at the same tim
   tools wrote (writes by commands, e.g. `sed -i` or a script, are not seen). Run it before big edits, a refactor, or a long workflow.
 - `codeflower-chat send KEY "MESSAGE"` messages one, e.g. "I am about to restructure analysis/qc.py:
   are you changing it?" or "Done with qc.py, it is yours". A chat that works gets it in its turn when
-  its agent takes messages while it works (Claude Code, Codex, Copilot). Otherwise the user is asked here:
+  its agent takes messages while it works (Claude Code, Codex, Copilot, Pi). Otherwise the user is asked here:
   wake it, give it to it with the user's next message there, or skip it (exit status 3). Then the
   command waits for the user's answer, which may take minutes: let it run (in the background if your
   shell gives up on it), and do not send the message again. Stopping it withdraws the question, and

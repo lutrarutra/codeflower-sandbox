@@ -113,6 +113,9 @@ jobs:
             # Copilot runs from its unpacked copy in the store: nothing of it lands in the home.
             HOME=/tmp/copilot-home copilot help environment > /dev/null
             test ! -e /tmp/copilot-home/.cache/copilot/pkg
+            # Pi runs through its launcher, with the npm its packages install with.
+            HOME=/tmp/pi-home node /opt/codeflower/runtime/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js --version
+            node /opt/codeflower/runtime/pi-npm/bin/npm-cli.js --version
           '
 
       - name: Check the agent runtimes in the image
@@ -129,12 +132,16 @@ jobs:
             test -f /opt/codeflower/agents.json
             test -d /opt/codeflower/agent-store -a -z "$(ls -A /opt/codeflower/agent-store)"
             test -f /opt/codeflower/agent-locks/dsh/package-lock.json
+            test -f /opt/codeflower/agent-locks/pi/package-lock.json
+            test -f /opt/codeflower/runtime/node_modules/pi-acp/dist/index.js
             for link in /opt/codeflower/agents/claude /opt/codeflower/agents/antigravity \
                 /opt/codeflower/runtime/node_modules/@deepseek-ai/dsh \
                 /opt/codeflower/runtime/node_modules/@anthropic-ai/claude-agent-sdk \
                 /opt/codeflower/runtime/node_modules/@openai/codex-linux-x64 \
                 /opt/codeflower/runtime/node_modules/opencode-linux-x64-baseline \
                 /opt/codeflower/runtime/node_modules/@github/copilot-linux-x64 \
+                /opt/codeflower/runtime/node_modules/@earendil-works/pi-coding-agent \
+                /opt/codeflower/runtime/pi-npm \
                 /opt/codeflower/runtime/copilot-cache; do
               test -L "$link" -a ! -e "$link"
             done
