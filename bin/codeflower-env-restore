@@ -1,0 +1,175 @@
+#!/opt/conda/bin/python3
+"""Rebuilds the project's environments from the recipe codeflower-env-export wrote to env/exports, e.g.
+after `codeflower projects import` or after scratch's clean-up deleted an env folder.
+
+Each part is restored on its own, so one that fails leaves the others in place: the project venv, each
+venv in env/venvs, each conda environment, the R library, then the editable installs whose code folder
+(/data/code/NAME) or workspace path is there. A part that is already there is updated, not made again.
+Writes env/exports/restore.json (each part's status) and exits 1 when a part failed.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# Tests set the folders elsewhere; a sandbox has them at these paths.
+STATE = Path(os.environ.get("CODEFLOWER_TEST_STATE") or "/codeflower-state")
+CODE = Path(os.environ.get("CODEFLOWER_TEST_CODE") or "/data/code")
+IMAGE_PYTHON = os.environ.get("CODEFLOWER_TEST_PYTHON") or "/opt/conda/bin/python"
+
+
+def say(message):
+    print(message, file=sys.stderr, flush=True)
+
+
+def tail(text, lines=15):
+    return "\n".join((text or "").strip().splitlines()[-lines:])
+
+
+def run(args, **kwargs):
+    return subprocess.run(args, capture_output=True, text=True, **kwargs)
+
+
+def requirements(path):
+    return [line for line in path.read_text().splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def restore_venv(prefix, recipe, settings):
+    python = prefix / "bin" / "python"
+    if not python.exists():
+        command = ["uv", "venv", "--quiet", "--python", settings.get("python") or IMAGE_PYTHON, str(prefix)]
+        if settings.get("system_site_packages", True):
+            command.insert(3, "--system-site-packages")
+        made = run(command)
+        if made.returncode != 0:
+            return "failed", "could not create the venv: " + tail(made.stderr)
+    if not requirements(recipe):
+        return "ok", "no packages"
+    installed = run(["uv", "pip", "install", "--quiet", "--python", str(python), "-r", str(recipe)])
+    if installed.returncode != 0:
+        return "failed", tail(installed.stderr)
+    return "ok", f"{len(requirements(recipe))} packages"
+
+
+def restore_conda(name, recipe):
+    root = Path(os.environ.get("CONDA_ENVS_DIRS") or STATE / "env" / "conda")
+    prefix = root / name
+    action = "update" if (prefix / "conda-meta").is_dir() else "create"
+    command = ["conda", "env", action, "--quiet", "-p", str(prefix), "-f", str(recipe)]
+    if action == "create":
+        command.insert(3, "--yes")
+    result = run(command)
+    if result.returncode != 0:
+        return "failed", tail(result.stderr or result.stdout)
+    return "ok", f"{action}d {prefix}"
+
+
+def r_library():
+    value = os.environ.get("R_LIBS_USER", "")
+    if not value or not shutil.which("Rscript"):
+        return None
+    result = run(["Rscript", "--no-init-file", "-e",
+                  'cat(path.expand(base:::.expand_R_libs_env_var(strsplit(Sys.getenv("R_LIBS_USER"), ":")[[1]][1])))'])
+    return Path(result.stdout.strip()) if result.returncode == 0 and result.stdout.strip() else None
+
+
+def restore_r(recipe):
+    library = r_library()
+    if not library:
+        return "failed", "R or R_LIBS_USER is missing"
+    library.mkdir(parents=True, exist_ok=True)
+    result = run(["Rscript", "--no-init-file", "-e",
+                  'args <- commandArgs(TRUE); renv::restore(project = tempfile(), lockfile = args[1], '
+                  'library = args[2], prompt = FALSE)', str(recipe), str(library)])
+    if result.returncode != 0:
+        return "failed", tail(result.stderr or result.stdout)
+    return "ok", str(library)
+
+
+def restore_editable(entry):
+    environment = entry.get("env") or "venv"
+    python = STATE / "env" / environment / "bin" / "python"
+    if entry.get("code"):
+        source = CODE / entry["code"] / entry.get("subpath", "")
+        missing = f"mount the code folder {entry['code']} (--code) and run codeflower-env-restore again"
+    elif "workspace" in entry:
+        source = STATE / "workspace" / entry["workspace"]
+        missing = f"workspace/{entry['workspace']} is not in the workspace"
+    else:
+        return "skipped", f"{entry.get('requirement') or entry.get('path')} came from a local path no other computer has"
+    if not source.exists():
+        return "skipped", missing
+    if not python.exists():
+        return "failed", f"{environment} has no Python"
+    command = ["uv", "pip", "install", "--quiet", "--python", str(python)]
+    command += ["-e", str(source)] if entry.get("editable", True) else [str(source)]
+    result = run(command)
+    if result.returncode != 0:
+        return "failed", tail(result.stderr)
+    return "ok", str(source)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--exports", help="the recipe's folder (default: env/exports)")
+    args = parser.parse_args()
+    exports = Path(args.exports) if args.exports else STATE / "env" / "exports"
+    if not exports.is_dir():
+        say(f"No environment recipe in {exports}: nothing to restore")
+        return 0
+    environment = {}
+    if (exports / "environment.json").exists():
+        environment = json.loads((exports / "environment.json").read_text())
+
+    parts = []
+
+    def part(name, step):
+        say(f"Restoring {name}…")
+        started = time.time()
+        try:
+            status, detail = step()
+        except Exception as error:  # One part's surprise must not stop the others.
+            status, detail = "failed", str(error)
+        parts.append({"part": name, "status": status, "detail": detail, "seconds": round(time.time() - started, 1)})
+        say(f"  {name}: {status}" + (f" ({detail.splitlines()[0]})" if detail and status != "ok" else ""))
+
+    venv_recipe = exports / "venv-requirements.txt"
+    if venv_recipe.exists():
+        venv = Path(os.environ.get("VIRTUAL_ENV") or STATE / "env" / "venv")
+        part("the project venv", lambda: restore_venv(venv, venv_recipe, {"python": IMAGE_PYTHON,
+                                                                          "system_site_packages": True}))
+    for recipe in sorted(exports.glob("uv-venv-*-requirements.txt")):
+        name = recipe.name[len("uv-venv-"):-len("-requirements.txt")]
+        settings = (environment.get("venvs") or {}).get(name) or {}
+        part(f"venv {name}", lambda recipe=recipe, name=name, settings=settings:
+             restore_venv(STATE / "env" / "venvs" / name, recipe, settings))
+    for recipe in sorted(exports.glob("conda-*.yml")):
+        name = recipe.stem[len("conda-"):]
+        part(f"conda environment {name}", lambda recipe=recipe, name=name: restore_conda(name, recipe))
+    if (exports / "R-library.lock").exists():
+        part("the R library", lambda: restore_r(exports / "R-library.lock"))
+    if (exports / "editables.json").exists():
+        for entry in json.loads((exports / "editables.json").read_text()):
+            label = entry.get("code") or entry.get("workspace") or entry.get("path")
+            part(f"editable {label}", lambda entry=entry: restore_editable(entry))
+
+    record = {"format": 1, "restored_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "parts": parts}
+    try:
+        (exports / "restore.json").write_text(json.dumps(record, indent=2) + "\n")
+    except OSError as error:  # A read-only recipe (a batch job) still restores.
+        say(f"Could not write {exports / 'restore.json'}: {error}")
+    failed = [entry["part"] for entry in parts if entry["status"] == "failed"]
+    if failed:
+        say("Not restored: " + ", ".join(failed))
+        return 1
+    print("Environment restored" if parts else "The recipe lists no environment")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,675 @@
+#!/opt/conda/bin/python3
+"""Checks the workspace before the user exports the project (`codeflower projects export`, run on their computer,
+never from here): which part each file goes in and how big each part and folder is, what is in the wrong place,
+and what an export leaves behind. With --write it keeps the table of what stays behind in EXPORT.md, the note the
+next computer's agent reads after `codeflower projects import`.
+
+The part rules are the app's (app/internal/sandbox/exportparts.go): keep the two the same.
+
+  codeflower-export-check [--size-limit 10M] [--json] [--write]
+"""
+
+import argparse
+import fnmatch
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+# Tests set the folders elsewhere; a sandbox has them at these paths.
+STATE = Path(os.environ.get("CODEFLOWER_TEST_STATE") or "/codeflower-state")
+DATA = Path(os.environ.get("CODEFLOWER_TEST_DATA") or "/data")
+WORKSPACE = STATE / "workspace"
+ENV = STATE / "env"
+
+NOTE = "EXPORT.md"
+BEGIN = "<!-- codeflower-export-check: begin -->"
+END = "<!-- codeflower-export-check: end -->"
+
+# The workspace's folders by part, as AGENTS.md lays them out.
+RESULTS_FOLDERS = ("figures", "results", "reports")
+DATA_FOLDERS = ("data", "logs")
+NEVER_NAMES = (".snakemake", "__pycache__", ".ipynb_checkpoints", ".pytest_cache", ".ruff_cache", ".mypy_cache",
+               ".venv", ".DS_Store", ".Rhistory", ".RData")
+ENV_SNAPSHOT = ("venv", "venvs", "conda", "R", "renv", "npm", "cargo", "src")
+
+FLAGS = {"code": "always", "results": "--with-results", "data": "--with-data", "inputs": "--with-inputs",
+         "env": "--with-env"}
+WHY = {"results": "results folder", "data": "data folder", "size": "over the size limit", "gitignore": ".gitignore",
+       "ignored": ".codeflowerignore (never exported)", "input": "input folder"}
+
+DATA_SUFFIXES = {".h5ad", ".h5", ".hdf5", ".h5mu", ".h5seurat", ".loom", ".zarr", ".parquet", ".feather", ".arrow",
+                 ".rds", ".rda", ".rdata", ".npy", ".npz", ".pkl", ".pickle", ".joblib", ".pt", ".pth", ".ckpt",
+                 ".safetensors", ".onnx", ".bam", ".sam", ".cram", ".bai", ".fastq", ".fq", ".vcf", ".mtx", ".gz",
+                 ".bz2", ".xz", ".zst", ".zip", ".tar", ".tgz", ".sqlite", ".db", ".duckdb", ".mat", ".nc", ".tif",
+                 ".tiff", ".czi", ".nd2"}
+TABLE_SUFFIXES = {".csv", ".tsv", ".xlsx", ".xls"}
+FIGURE_SUFFIXES = {".png", ".jpg", ".jpeg", ".svg", ".pdf", ".gif", ".webp", ".eps"}
+SCRIPT_SUFFIXES = {".py", ".r", ".sh", ".ipynb", ".rmd", ".qmd", ".jl", ".m"}
+TEXT_SUFFIXES = SCRIPT_SUFFIXES | {".smk", ".yaml", ".yml", ".toml", ".json", ".cfg", ".ini", ".txt", ".nf", ".wdl"}
+TEXT_NAMES = {"Snakefile", "Makefile", "Dockerfile", "nextflow.config"}
+# Folders of the code part that keep their own layout: figures, tables and small data files are expected there
+# (codeflower-repro's pipelines/NAME has its own data/ and results/).
+OWN_LAYOUT = ("pipelines", "roots", "plans", ".git", "assets", "docs")
+TABLE_LIMIT = 1 << 20
+
+HOST_PATH = re.compile(r"(?<![\w./-])(/Users/[^\s'\"`]+|/home/[^\s'\"`]+|/private/(?:var|tmp)/[^\s'\"`]+|"
+                       r"\b[A-Za-z]:\\{1,2}[A-Za-z][^\s'\"`]*)")
+MOUNT_PATH = re.compile(r"/data/(input|output|code)/([A-Za-z0-9._-]+)")
+WRITES = re.compile(r"to_parquet|to_csv|to_feather|write|save|dump|savefig|export|>|\bout\b|output|-o\b", re.I)
+DOWNLOADS = re.compile(r"https?://|wget|curl|download|urlretrieve|requests\.get|fetch|gsutil|aws s3|prefetch|fasterq",
+                       re.I)
+
+
+# --- the part rules (exportparts.go) ---
+
+class IgnoreList:
+    """The subset of gitignore that export reads, as exportparts.go does."""
+
+    def __init__(self, path):
+        self.patterns = []
+        try:
+            lines = path.read_text(errors="replace").splitlines()
+        except OSError:
+            return
+        for line in lines:
+            line = line.rstrip(" \t\r")
+            if not line or line.startswith("#"):
+                continue
+            negate = line.startswith("!")
+            if negate:
+                line = line[1:]
+            if line.startswith("\\"):
+                line = line[1:]
+            folder_only = line.endswith("/")
+            line = line.rstrip("/")
+            anchored = line.startswith("/") or "/" in line
+            line = line.lstrip("/")
+            if line:
+                self.patterns.append((line.split("/"), negate, folder_only, anchored))
+
+    def matches(self, relative, folder):
+        segments = relative.split("/")
+        ignored = False
+        for pattern, negate, folder_only, anchored in self.patterns:
+            for end in range(len(segments), 0, -1):
+                if folder_only and not (folder or end < len(segments)):
+                    continue
+                path = segments[:end]
+                hit = match_segments(pattern, path) if anchored else fnmatch.fnmatchcase(path[-1], pattern[0])
+                if hit:
+                    ignored = not negate
+                    break
+        return ignored
+
+
+def match_segments(pattern, segments):
+    if not pattern:
+        return not segments
+    if pattern[0] == "**":
+        return any(match_segments(pattern[1:], segments[skip:]) for skip in range(len(segments) + 1))
+    return bool(segments) and fnmatch.fnmatchcase(segments[0], pattern[0]) and match_segments(pattern[1:], segments[1:])
+
+
+def is_never_name(name):
+    return name in NEVER_NAMES or name.startswith(".") and name.endswith(".codeflower-partial")
+
+
+class Rules:
+    def __init__(self, workspace, size_limit):
+        self.never = IgnoreList(workspace / ".codeflowerignore")
+        self.not_code = IgnoreList(workspace / ".gitignore")
+        self.size_limit = size_limit
+
+    def folder(self, relative):
+        """(part, reason) of a folder whose name decides its part, else None. Part None: never exported."""
+        segments = relative.split("/")
+        if any(is_never_name(segment) for segment in segments):
+            return None, "cache"
+        if self.never.matches(relative, True):
+            return None, "ignored"
+        top = segments[0]
+        if top == ".git":
+            return "code", ""
+        if top in RESULTS_FOLDERS:
+            return "results", "results"
+        if top in DATA_FOLDERS:
+            return "data", "data"
+        if self.not_code.matches(relative, True):
+            return "data", "gitignore"
+        return None
+
+    def file(self, relative, size):
+        folder = relative.rpartition("/")[0]
+        if folder:
+            decided = self.folder(folder)
+            if decided:
+                return decided
+        name = relative.rpartition("/")[2]
+        if is_never_name(name):
+            return None, "cache"
+        if self.never.matches(relative, False):
+            return None, "ignored"
+        if not folder and name in RESULTS_FOLDERS:
+            return "results", "results"
+        if not folder and name in DATA_FOLDERS:
+            return "data", "data"
+        if self.not_code.matches(relative, False):
+            return "data", "gitignore"
+        if size > self.size_limit:
+            return "data", "size"
+        return "code", ""
+
+
+# --- walking ---
+
+def usage(folder):
+    files = size = 0
+    for root, folders, names in os.walk(folder):
+        for name in names:
+            try:
+                info = os.lstat(os.path.join(root, name))
+            except OSError:
+                continue
+            if os.path.isfile(os.path.join(root, name)) and not os.path.islink(os.path.join(root, name)):
+                files += 1
+                size += info.st_size
+    return files, size
+
+
+class Survey:
+    def __init__(self, rules):
+        self.rules = rules
+        self.parts = {}         # part -> [files, bytes]
+        self.folders = {}       # top folder (or "." for top files) -> {part: [files, bytes]}
+        self.missing = []       # rows of what a default export leaves out, as the app lists them
+        self.code_files = []    # (relative, size) of the code part
+        self.data_files = []    # relative paths of files in left-out data folders, for the orphan check
+        self.links = []
+        self.cache = [0, 0]
+
+    def count(self, part, relative, files, size):
+        totals = self.parts.setdefault(part, [0, 0])
+        totals[0] += files
+        totals[1] += size
+        top = relative.split("/")[0] if "/" in relative.rstrip("/") or relative.endswith("/") else "."
+        folder = self.folders.setdefault(top, {}).setdefault(part, [0, 0])
+        folder[0] += files
+        folder[1] += size
+
+    def walk(self, folder=WORKSPACE, relative=""):
+        try:
+            entries = sorted(os.scandir(folder), key=lambda entry: entry.name)
+        except OSError:
+            return
+        for entry in entries:
+            path = f"{relative}{entry.name}"
+            if entry.is_symlink():
+                self.links.append(path)
+                continue
+            if entry.is_dir():
+                decided = self.rules.folder(path)
+                if decided is None or decided[0] == "code":
+                    self.walk(Path(entry.path), path + "/")
+                    continue
+                part, reason = decided
+                files, size = usage(entry.path)
+                if reason == "cache":
+                    self.cache[0] += files
+                    self.cache[1] += size
+                    continue
+                if not files:
+                    continue  # An empty folder: nothing to get back.
+                self.missing.append({"path": path + "/", "part": part, "reason": reason, "files": files,
+                                     "bytes": size})
+                if part:
+                    self.count(part, path + "/", files, size)
+                if part == "data":
+                    for root, _, names in os.walk(entry.path):
+                        for name in names:
+                            self.data_files.append(os.path.relpath(os.path.join(root, name), WORKSPACE))
+                continue
+            if not entry.is_file():
+                continue
+            size = entry.stat().st_size
+            part, reason = self.rules.file(path, size)
+            if reason == "cache":
+                self.cache[0] += 1
+                self.cache[1] += size
+                continue
+            if part:
+                self.count(part, path, 1, size)
+            if part == "code":
+                self.code_files.append((path, size))
+            else:
+                self.missing.append({"path": path, "part": part, "reason": reason, "files": 1, "bytes": size})
+                if part == "data":
+                    self.data_files.append(path)
+
+
+# --- what the code says ---
+
+def is_text(relative):
+    name = relative.rpartition("/")[2]
+    return name in TEXT_NAMES or Path(name).suffix.lower() in TEXT_SUFFIXES
+
+
+def read_code(code_files):
+    """The code part's text files, by path (big files and .git skipped)."""
+    texts = {}
+    for relative, size in code_files:
+        if relative.startswith(".git/") or relative == NOTE or not is_text(relative) or size > 2 << 20:
+            continue
+        try:
+            texts[relative] = (WORKSPACE / relative).read_text(errors="replace")
+        except OSError:
+            pass
+    return texts
+
+
+def mentions(texts, needle):
+    """(file, line) of the code that names needle, scripts first."""
+    found = []
+    for relative, text in texts.items():
+        for line in text.splitlines():
+            if needle in line:
+                found.append((relative, line))
+                break
+    found.sort(key=lambda item: (not item[0].startswith("scripts/"), item[0]))
+    return found
+
+
+def guess_how(row, texts):
+    """A guess at how to get a missing row back, marked with `?` for the agent to check, or ''."""
+    path = row["path"]
+    if row["reason"] == "input":
+        return ""
+    if path.rstrip("/") in RESULTS_FOLDERS + DATA_FOLDERS:
+        scripts = sorted(relative for relative in texts if relative.startswith("scripts/") and
+                         Path(relative).suffix.lower() in SCRIPT_SUFFIXES)
+        return "? rerun `scripts/` in order" if scripts else ""
+    name = path.rstrip("/").rpartition("/")[2]
+    for needle in (path.rstrip("/"), name if len(name) >= 5 else None):
+        if not needle:
+            continue
+        found = mentions(texts, needle)
+        for relative, line in found:
+            if DOWNLOADS.search(line):
+                return f"? downloaded by `{relative}`"
+        for relative, line in found:
+            if WRITES.search(line):
+                return f"? made by `{relative}`"
+        if found:
+            return f"? named in `{found[0][0]}`"
+    return ""
+
+
+# --- the environment ---
+
+def env_snapshot_size():
+    files = size = 0
+    for name in ENV_SNAPSHOT:
+        if (ENV / name).is_dir():
+            more_files, more_size = usage(ENV / name)
+            files += more_files
+            size += more_size
+    return files, size
+
+
+def recipe_state():
+    exports = ENV / "exports"
+    stamp = exports / "exported-at"
+    recipe = [path.name for path in sorted(exports.glob("*")) if path.name not in ("restore.json", "restore.log")] \
+        if exports.is_dir() else []
+    newest = 0.0
+    for pattern in ("venv/lib/python*/site-packages", "venvs/*/lib/python*/site-packages", "conda/*/conda-meta",
+                    "R/*"):
+        for match in ENV.glob(pattern):
+            if match.name != "renv-cache":
+                newest = max(newest, match.stat().st_mtime)
+    stale = bool(newest) and (not stamp.exists() or newest > stamp.stat().st_mtime)
+    exported_at = stamp.read_text().strip() if stamp.exists() else ""
+    return {"files": recipe, "exported_at": exported_at, "stale": stale}
+
+
+def mounted(kind):
+    try:
+        return sorted(entry.name for entry in os.scandir(DATA / kind) if entry.is_dir())
+    except OSError:
+        return []
+
+
+# --- EXPORT.md ---
+
+def table_cells(row):
+    row = row.strip()
+    if row.startswith("|"):
+        row = row[1:]
+    if row.endswith("|") and not row.endswith("\\|"):
+        row = row[:-1]
+    return [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", row)]
+
+
+def read_note():
+    """(text, {path: how}) of EXPORT.md's table, as the app reads it."""
+    try:
+        text = (WORKSPACE / NOTE).read_text()
+    except OSError:
+        return None, {}
+    notes = {}
+    inside = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == BEGIN:
+            inside = True
+        elif stripped == END:
+            inside = False
+        elif inside and stripped.startswith("|"):
+            cells = table_cells(stripped)
+            if len(cells) >= 2 and len(cells[0]) > 2 and cells[0].startswith("`") and cells[0].endswith("`"):
+                notes[cells[0].strip("`")] = cells[-1]
+    return text, notes
+
+
+def how_for(notes, path):
+    if path in notes:
+        return notes[path]
+    folders = [folder for folder in notes if folder.endswith("/") and path.startswith(folder)]
+    return notes[max(folders, key=len)] if folders else ""
+
+
+def size_text(size):
+    if size < 1000:
+        return f"{size} B"
+    value = float(size)
+    for unit in ("kB", "MB", "GB", "TB"):
+        value /= 1000
+        if value < 1000 or unit == "TB":
+            return f"{value:.1f} {unit}"
+
+
+def binary_size(size):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024 or unit == "GiB":
+            return f"{size:g} {unit}"
+        size /= 1024
+
+
+def row_size(row):
+    if row.get("files") is None:
+        return ""
+    files = row["files"]
+    return size_text(row["bytes"]) + (f", {files} files" if files != 1 else "")
+
+
+def escape(cell):
+    return cell.replace("|", "\\|").replace("\n", " ")
+
+
+TEMPLATE = """# Exporting this project
+
+Notes for whoever imports this project on another computer (`codeflower projects import`): their agent reads this
+first. Keep it current; `codeflower-export-check --write` keeps the table at the end.
+
+## What it is
+
+<!-- One paragraph: the question, what has been done, where it stands. -->
+
+## Inputs
+
+<!-- Each input folder (/data/input/NAME): what it holds, its size, where to get it (URL, accession, who has it). -->
+
+## Rerun
+
+<!-- The steps in order, with the command for each and about how long it takes. -->
+
+## Expected results
+
+<!-- The numbers or files that show a rerun worked (e.g. a value in results/summary.csv). -->
+
+## What stays behind
+
+What a default export (code and the environment's recipe) leaves out, why, and how to get it back.
+
+"""
+
+
+def write_note(rows, text, notes):
+    """Writes the table into EXPORT.md: the rows of what stays behind with the how the agent wrote, rows the
+    agent added inside a left-out folder kept, empty hows guessed. Returns the rows written."""
+    paths = {row["path"] for row in rows}
+    extra = [path for path in notes if path not in paths and any(
+        row["path"].endswith("/") and path.startswith(row["path"]) for row in rows)]
+    lines = [BEGIN, "| Path | Size | Why | How to get it |", "|---|---|---|---|"]
+    for row in rows:
+        lines.append(f"| `{escape(row['path'])}` | {row_size(row)} | {WHY.get(row['reason'], row['reason'])} | "
+                     f"{escape(row['how'])} |")
+    for path in sorted(extra):
+        lines.append(f"| `{escape(path)}` | | inside a folder above | {escape(notes[path])} |")
+    lines.append(END)
+    table = "\n".join(lines)
+    if text is None:
+        text = TEMPLATE + table + "\n"
+    elif BEGIN in text and END in text:
+        start = text.index(BEGIN)
+        text = text[:start] + table + text[text.index(END, start) + len(END):]
+    else:
+        text = text.rstrip("\n") + "\n\n## What stays behind\n\n" + table + "\n"
+    (WORKSPACE / NOTE).write_text(text)
+
+
+# --- the check ---
+
+def parse_size(text):
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kmgt]?)i?b?\s*", text, re.I)
+    if not match:
+        raise argparse.ArgumentTypeError(f"not a size: {text}")
+    return int(float(match.group(1)) * (1 << (10 * " kmgt".index(match.group(2).lower() or " "))))
+
+
+def check(size_limit):
+    rules = Rules(WORKSPACE, size_limit)
+    survey = Survey(rules)
+    survey.walk()
+    texts = read_code(survey.code_files)
+    text, notes = read_note()
+    problems = []
+
+    def problem(kind, path, fix):
+        problems.append({"kind": kind, "path": path, "fix": fix})
+
+    # What is in the wrong place.
+    for row in survey.missing:
+        if row["reason"] == "size":
+            problem("large", row["path"], f"{size_text(row['bytes'])} outside data/: an export leaves it out as data. "
+                    "Move it to data/ (and the code that writes it), or make it smaller.")
+    for relative, size in survey.code_files:
+        top, _, rest = relative.partition("/")
+        if top in OWN_LAYOUT or relative == NOTE:
+            continue
+        suffix = Path(relative).suffix.lower()
+        if suffix in DATA_SUFFIXES:
+            problem("data-in-code", relative, "a data file in the code part: move it to data/.")
+        elif suffix in TABLE_SUFFIXES and size > TABLE_LIMIT:
+            problem("data-in-code", relative, f"a {size_text(size)} table in the code part: move it to data/ "
+                    "(results/ only for small tables).")
+        elif suffix in TABLE_SUFFIXES and top != "scripts" and rest:
+            problem("table-in-code", relative, "a table outside scripts/: results/ if a script makes it, "
+                    "scripts/ if it is a config.")
+        elif suffix in TABLE_SUFFIXES and not rest:
+            problem("table-in-code", relative, "a table at the top: results/ if a script makes it, scripts/ if "
+                    "it is a config.")
+        elif suffix in FIGURE_SUFFIXES:
+            problem("figure-in-code", relative, "a figure in the code part: move it to figures/ (or reports/).")
+        elif suffix in SCRIPT_SUFFIXES and not rest:
+            problem("script-at-top", relative, "a script at the top: move it to scripts/ (and fix the paths that "
+                    "name it).")
+    for relative, content in texts.items():
+        for number, line in enumerate(content.splitlines(), 1):
+            match = HOST_PATH.search(line)
+            if match:
+                problem("host-path", f"{relative}:{number}", f"`{match.group(1)[:60]}` is a path of one computer: "
+                        "use the workspace (relative paths) or /data/input/NAME.")
+                break
+    names = {"input": set(), "output": set(), "code": set()}
+    for content in texts.values():
+        for kind, name in MOUNT_PATH.findall(content):
+            names[kind].add(name)
+    for kind in names:
+        for name in sorted(names[kind] - set(mounted(kind))):
+            problem("not-mounted", f"/data/{kind}/{name}", f"the code names this {kind} folder, which is not "
+                    "mounted here: say in EXPORT.md what it is, or fix the path.")
+    if survey.links:
+        problem("links", ", ".join(survey.links[:5]), "symbolic links never go in an export: copy what they "
+                "point to, or say in EXPORT.md where it is.")
+
+    # Where the data comes from.
+    orphans = []
+    for relative in survey.data_files:
+        name = relative.rpartition("/")[2]
+        if relative.startswith("logs/") or mentions(texts, relative) or len(name) >= 5 and mentions(texts, name):
+            continue
+        if how_for(notes, relative).lstrip("? ") and relative in notes:
+            continue
+        orphans.append(relative)
+    for relative in orphans[:20]:
+        problem("no-source", relative, "no script names it: say in EXPORT.md where it comes from (a row "
+                "for it in the table), or add the step that makes or downloads it.")
+    if len(orphans) > 20:
+        problem("no-source", f"… {len(orphans) - 20} more in data/", "as above")
+
+    # The environment.
+    recipe = recipe_state()
+    if not recipe["files"]:
+        problem("recipe", "env/exports", "no recipe of the environment: run `codeflower-env-export` (the export "
+                "also refreshes it, where it can).")
+    elif recipe["stale"]:
+        problem("recipe", "env/exports", "the environment changed after its recipe was written: run "
+                "`codeflower-env-export`.")
+
+    # What stays behind, and EXPORT.md.
+    input_sizes = {name: usage(DATA / "input" / name) for name in mounted("input")}
+    rows = [dict(row) for row in survey.missing if row["part"] in ("results", "data") or row["reason"] == "ignored"]
+    for name, (files, size) in input_sizes.items():
+        rows.append({"path": f"/data/input/{name}/", "part": "inputs", "reason": "input", "files": files,
+                     "bytes": size})
+    for row in rows:
+        row["how"] = how_for(notes, row["path"]) or guess_how(row, texts)
+    if text is None:
+        problem("note", NOTE, "missing: run `codeflower-export-check --write`, then fill in its sections and the "
+                "How column.")
+    else:
+        if BEGIN not in text:
+            problem("note", NOTE, "no table of what stays behind: run `codeflower-export-check --write`.")
+        newest = max((os.stat(WORKSPACE / relative).st_mtime for relative in texts
+                      if relative.startswith("scripts/")), default=0)
+        if newest > os.stat(WORKSPACE / NOTE).st_mtime:
+            problem("note", NOTE, "older than the newest script: check that it still says how to rerun.")
+        written = set(notes)
+        for row in rows:
+            if row["path"] not in written and not how_for(notes, row["path"]):
+                problem("note", row["path"], "not in EXPORT.md's table: run `codeflower-export-check --write`.")
+            elif not row["how"] or row["how"].startswith("?"):
+                problem("how", row["path"], "no checked note on how to get it back: fill in its How cell.")
+
+    env_files, env_size = env_snapshot_size()
+    default_size = survey.parts.get("code", [0, 0])[1]
+    return {
+        "workspace": str(WORKSPACE),
+        "size_limit": size_limit,
+        "parts": {part: {"files": count[0], "bytes": count[1], "export": FLAGS[part]}
+                  for part, count in survey.parts.items()},
+        "inputs": {name: {"files": count[0], "bytes": count[1]} for name, count in input_sizes.items()},
+        "env": {"files": env_files, "bytes": env_size, "recipe": recipe},
+        "cache": {"files": survey.cache[0], "bytes": survey.cache[1]},
+        "folders": {folder: {part: {"files": count[0], "bytes": count[1]} for part, count in parts.items()}
+                    for folder, parts in sorted(survey.folders.items())},
+        "default_export_bytes": default_size,
+        "stays_behind": rows,
+        "mounts_named": {kind: sorted(found) for kind, found in names.items() if found},
+        "problems": problems,
+        "note": NOTE if text is not None else None,
+        "_text": text,
+        "_notes": notes,
+    }
+
+
+def report(result):
+    out = []
+    out.append(f"Workspace {result['workspace']}, sorted as `codeflower projects export` sorts it "
+               f"(files over {binary_size(result['size_limit'])} are data):\n")
+    out.append(f"  {'part':<9} {'files':>7} {'size':>10}  export")
+    for part in ("code", "results", "data"):
+        count = result["parts"].get(part)
+        if count:
+            out.append(f"  {part:<9} {count['files']:>7} {size_text(count['bytes']):>10}  {count['export']}")
+    if result["inputs"]:
+        files = sum(count["files"] for count in result["inputs"].values())
+        size = sum(count["bytes"] for count in result["inputs"].values())
+        out.append(f"  {'inputs':<9} {files:>7} {size_text(size):>10}  --with-inputs (" + ", ".join(
+            f"{name} {size_text(count['bytes'])}" for name, count in result["inputs"].items()) + ")")
+    env = result["env"]
+    recipe = env["recipe"]
+    out.append(f"  {'env':<9} {env['files']:>7} {size_text(env['bytes']):>10}  --with-env; its recipe always goes "
+               f"({len(recipe['files'])} files" + (f", written {recipe['exported_at']}" if recipe["exported_at"] else "")
+               + ")")
+    if result["cache"]["files"]:
+        out.append(f"  {'caches':<9} {result['cache']['files']:>7} {size_text(result['cache']['bytes']):>10}  never")
+    out.append(f"\nA default export takes about {size_text(result['default_export_bytes'])} of the workspace.\n")
+    out.append("By folder:")
+    for folder, parts in result["folders"].items():
+        label = "(top)" if folder == "." else folder + "/"
+        for part, count in parts.items():
+            out.append(f"  {label:<24} {part:<8} {count['files']:>7} {size_text(count['bytes']):>10}")
+    rows = result["stays_behind"]
+    if rows:
+        out.append("\nWhat a default export leaves behind, and how to get it back:")
+        for row in rows:
+            size = row_size(row)
+            out.append(f"  {row['path']}" + (f" ({size})" if size else "") + f": {WHY.get(row['reason'], row['reason'])}"
+                       + f". How: {row['how'] or '-'}")
+    if result["mounts_named"]:
+        out.append("\nFolders the code names: " + ", ".join(
+            f"/data/{kind}/{name}" for kind, found in result["mounts_named"].items() for name in found))
+    problems = result["problems"]
+    out.append(f"\nTo fix ({len(problems)}):" if problems else "\nNothing to fix.")
+    for item in problems:
+        out.append(f"  - [{item['kind']}] {item['path']}: {item['fix']}")
+    project = os.environ.get("CODEFLOWER_PROJECT_ARG") or "PROJECT"
+    if re.search(r"[^\w./-]", project):
+        project = "'" + project.replace("'", "'\\''") + "'"
+    out.append(f"\nExport runs on the user's computer, never here: `codeflower projects export {project}` "
+               "(--with-results, --with-data, --with-inputs, --with-env add parts).")
+    return "\n".join(out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--size-limit", type=parse_size, default=10 << 20,
+                        help="the largest file the code part takes (default 10M, as the export's)")
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    parser.add_argument("--write", action="store_true",
+                        help=f"write the table of what stays behind into {NOTE} (made if missing), then check again")
+    options = parser.parse_args()
+    if not WORKSPACE.is_dir():
+        sys.exit(f"No workspace at {WORKSPACE}.")
+    result = check(options.size_limit)
+    if options.write:
+        write_note(result["stays_behind"], result["_text"], result["_notes"])
+        # Written just now, so not older than the scripts.
+        now = time.time()
+        os.utime(WORKSPACE / NOTE, (now, now))
+        result = check(options.size_limit)
+    del result["_text"], result["_notes"]
+    if options.json:
+        print(json.dumps(result, indent=2))
+        return
+    print(report(result))
+    if options.write:
+        print(f"\nWrote the table of what stays behind in {WORKSPACE / NOTE}.")
+
+
+if __name__ == "__main__":
+    main()

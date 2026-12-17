@@ -66,7 +66,6 @@ instead, run `codeflower-agents install codex` in a `RUN` step of a `FROM` this 
 
 - `Dockerfile`, `entrypoint.sh`: the image and its start script, which prepares the project's
   environment and starts the bridge
-- `bin/`: commands for the agent: `codeflower-show`, `codeflower-pty`, `codeflower-env-export`,
 - `package.json`: the agents' adapters and launchers, pinned exactly; the agents themselves are links into the
   agent store
 - `agents/dsh/`: dsh's own `package.json` and lockfile, which the image carries and `codeflower-agents` installs
@@ -75,6 +74,9 @@ instead, run `codeflower-agents install codex` in a `RUN` step of a `FROM` this 
   book in `skills/`); the agents outside it come with their own
 - `bin/codeflower-agents`: the agents' installer (`list`, `install ID...|all`), which the app, the
   bridge's Install button and plain Docker users run; it reads `/opt/codeflower/agents.json`
+- `bin/`: commands for the agent: `codeflower-show`, `codeflower-pty`, `codeflower-env-export`, `codeflower-env-restore` and `codeflower-export-check`
+  (the environment's recipe, installing it again, and the workspace checked and `EXPORT.md` written for
+  `codeflower projects export`/`import`),
   `codeflower-network`, `codeflower-doctor` (the worker's resources, whether the app submits batch jobs for it and, when isolated, its
   allowlist), `codeflower-job` (batch jobs the app submits, each run in a sandbox like this one), `codeflower-watch` (waits for a condition without holding the agent's turn: a command the worker runs every so often, which tells the chat when it holds), `codeflower-inventory` (describes the mounted data: formats, shapes, columns),
   `codeflower-repro` (reproducible pipeline archives) and `snakemake` (run with the project's Python)

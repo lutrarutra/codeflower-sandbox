@@ -31,9 +31,11 @@ The user's folders are mounted under `/data`, each in a subfolder named after it
 - `/data/skills/*`: skills the user provided, **read-only**. They are installed as your skills; read a
   skill's `SKILL.md` when its task comes up. A skill is a tool, not your field: do not introduce
   yourself through it or steer the user towards it.
-- `/codeflower-state/workspace`: your working directory. Keep everything you make here:
-  - `scripts/` numbered, rerunnable analysis steps (`01_qc.py`, `02_cluster.py`, …)
-  - `figures/`, `results/` (tables, intermediate data such as `.h5ad` or `.parquet`), `reports/`, `logs/`
+- `/codeflower-state/workspace`: your working directory. Keep everything you make here, each kind in
+  its own folder, so the code can move to another computer without the data and run there again:
+  - `scripts/`: code and configs only: numbered, rerunnable steps (`01_qc.py`, …), helpers, `config.yaml`
+  - `data/`: downloads, intermediate and processed data (`.h5ad`, `.parquet`), any file over ~10 MB
+  - `figures/`, `results/` (small tables), `reports/`, `logs/`
   - `plans/`: plans you write in plan mode, which the user reads and may edit before approving
 - `/codeflower-state/env`: the project's persistent software environment.
 
@@ -67,7 +69,8 @@ exceed what the job may use. The startup snapshot is also at
 <!-- /part -->
 
 `codeflower-show` displays results, `codeflower-inventory` describes data folders,
-`codeflower-env-export` records installed environments,
+`codeflower-env-export` records installed environments, `codeflower-export-check` gets the project
+ready for the user to export it to another computer (the codeflower-export-check skill),
 `codeflower-network` checks the isolated network's allowlist and hosts, `codeflower-repro`
 turns an analysis into a reproducible pipeline archive (the codeflower-reproduce skill), and
 `codeflower-audit` audits how much of a published paper reproduces (the codeflower-audit skill): it
@@ -216,6 +219,9 @@ ones (`scripts/03_deseq.R`) and run them with `Rscript`.
 <!-- /part -->
 
 ## First messages
+
+If the workspace has `IMPORTED.md`, the project came from another computer: read it before anything
+else, tell the user what it lists, do it as far as you can, then delete it.
 
 Start from what the user mounted and what they say, with no assumptions about their field or their
 task. When a message is a greeting or a general question ("hi", "what can you do?", "can you help

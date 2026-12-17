@@ -21,6 +21,7 @@ test('reads the ordered chat actions from their templates', async () => {
       ['update-roots', 'queue'],
       ['reproducible-pipeline', 'queue'],
       ['audit-paper', 'queue'],
+      ['export-check', 'queue'],
       ['wrap-up', 'interrupt']
     ]
   );

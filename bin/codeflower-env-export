@@ -1,38 +1,197 @@
-#!/bin/sh
-# Writes a readable recipe of the environments installed in the project,
-# so they can be recreated or turned into a new image.
-set -eu
+#!/opt/conda/bin/python3
+"""Writes a readable recipe of the environments installed in the project to env/exports, so they can be
+recreated (codeflower-env-restore, `codeflower projects import`) or turned into a new image.
 
-state=/codeflower-state
-venv="${VIRTUAL_ENV:-$state/env/venv}"
-out="$state/env/exports"
-mkdir -p "$out"
+  venv-requirements.txt                the project venv's own packages (uv pip freeze), without editables
+  uv-venv-NAME-requirements.txt        the same for each venv in env/venvs/NAME
+  conda-NAME.yml                       each conda environment in env/conda (conda env export --no-builds)
+  R-library.lock                       the project's R library (R_LIBS_USER) as an renv lockfile
+  editables.json                       editable and local installs, which another computer cannot install
+                                       from a package index: the code folder or workspace path each came from
+  environment.json                     what the recipe was made with: platform, image, Python and R versions
+  exported-at                          when
+"""
 
-uv pip freeze --python "$venv/bin/python" > "$out/venv-requirements.txt"
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import unquote, urlparse
 
-for prefix in "$state"/env/venvs/*/; do
-  if [ -x "$prefix/bin/python" ]; then
-    uv pip freeze --python "$prefix/bin/python" > "$out/uv-venv-$(basename "$prefix")-requirements.txt"
-  fi
-done
+# Tests set the folders elsewhere; a sandbox has them at these paths.
+STATE = Path(os.environ.get("CODEFLOWER_TEST_STATE") or "/codeflower-state")
+CODE = Path(os.environ.get("CODEFLOWER_TEST_CODE") or "/data/code")
+STORYTELLER = STATE / "env" / "src" / "storyteller"
 
-for prefix in "${CONDA_ENVS_DIRS:-$state/env/conda}"/*/; do
-  if [ -d "$prefix/conda-meta" ]; then
-    conda env export --no-builds -p "$prefix" > "$out/conda-$(basename "$prefix").yml"
-  fi
-done
 
-# The project's R library (R_LIBS_USER) as an renv lockfile, which
-# renv::restore(lockfile = …) rebuilds. renv projects keep their own renv.lock.
-# --no-init-file: a workspace .Rprofile may activate an renv project instead.
-if [ -n "${R_LIBS_USER:-}" ] && command -v Rscript >/dev/null 2>&1; then
-  Rscript --no-init-file -e '
-    library <- path.expand(base:::.expand_R_libs_env_var(strsplit(Sys.getenv("R_LIBS_USER"), ":")[[1]][1]))
-    if (length(list.dirs(library, recursive = FALSE))) {
-      renv::snapshot(project = tempfile(), library = library, lockfile = commandArgs(TRUE)[1],
-                     type = "all", prompt = FALSE, force = TRUE)
-    }' "$out/R-library.lock" >/dev/null || echo "Could not export the R library" >&2
-fi
+def platform_name():
+    machine = platform.machine().lower()
+    return "linux/" + {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(machine, machine)
 
-date -u +%Y-%m-%dT%H:%M:%SZ > "$out/exported-at"
-echo "Environment recipe written to $out"
+
+def run(args):
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def path_of(requirement):
+    """The local path an editable (-e file:///x) or local (name @ file:///x) requirement names, else None."""
+    url = requirement[3:].strip() if requirement.startswith("-e ") else requirement.partition(" @ ")[2].strip()
+    if url.startswith("file://"):
+        return Path(unquote(urlparse(url).path))
+    if url.startswith("/"):
+        return Path(url)
+    return None
+
+
+def where(path):
+    """Where a local install came from, as another computer can find it: a code folder, or the workspace."""
+    try:
+        relative = path.relative_to(CODE)
+        parts = relative.parts
+        if parts:
+            return {"code": parts[0], "subpath": "/".join(parts[1:])}
+    except ValueError:
+        pass
+    try:
+        return {"workspace": path.relative_to(STATE / "workspace").as_posix()}
+    except ValueError:
+        return {}
+
+
+def freeze(python, environment, editables):
+    """The environment's pins; editable and local installs go to editables instead."""
+    frozen = run(["uv", "pip", "freeze", "--quiet", "--python", str(python)])
+    if frozen.returncode != 0:
+        print(f"Could not list the packages of {python.parent.parent}: {frozen.stderr.strip()}", file=sys.stderr)
+        return None
+    pins = []
+    for line in frozen.stdout.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        path = path_of(line)
+        if path is None:
+            pins.append(line)
+            continue
+        if path == STORYTELLER:
+            continue  # The image brings it; the entrypoint installs it.
+        entry = {"env": environment, "editable": line.startswith("-e "), "path": str(path)}
+        entry.update(where(path))
+        if not line.startswith("-e "):
+            entry["requirement"] = line
+        editables.append(entry)
+    return "\n".join(pins) + "\n" if pins else ""
+
+
+def pyvenv(prefix):
+    """The Python version and system site packages of a venv, from its pyvenv.cfg."""
+    settings = {}
+    config = prefix / "pyvenv.cfg"
+    if config.exists():
+        for line in config.read_text().splitlines():
+            key, _, value = line.partition("=")
+            settings[key.strip()] = value.strip()
+    return {"python": settings.get("version_info") or settings.get("version") or "",
+            "system_site_packages": settings.get("include-system-site-packages", "false").lower() == "true"}
+
+
+def r_library():
+    value = os.environ.get("R_LIBS_USER", "")
+    if not value or not shutil.which("Rscript"):
+        return None, None
+    result = run(["Rscript", "--no-init-file", "-e",
+                  'cat(path.expand(base:::.expand_R_libs_env_var(strsplit(Sys.getenv("R_LIBS_USER"), ":")[[1]][1])),'
+                  ' paste(R.version$major, R.version$minor, sep = "."), sep = "\\n")'])
+    lines = result.stdout.strip().splitlines()
+    if result.returncode != 0 or len(lines) != 2:
+        return None, None
+    return Path(lines[0]), lines[1]
+
+
+def write(path, text, written):
+    path.write_text(text)
+    written.append(path.name)
+
+
+def main():
+    out = STATE / "env" / "exports"
+    out.mkdir(parents=True, exist_ok=True)
+    # Environments removed since the last export leave the recipe too.
+    for old in list(out.glob("uv-venv-*-requirements.txt")) + list(out.glob("conda-*.yml")):
+        old.unlink()
+    written, editables = [], []
+    environment = {"format": 1, "platform": platform_name(), "image": {}, "venvs": {}, "conda": [], "files": {}}
+    for name, key in (("CODEFLOWER_IMAGE_REF", "ref"), ("CODEFLOWER_IMAGE_DIGEST", "digest"), ("CODEFLOWER_IMAGE_ID", "id")):
+        if os.environ.get(name):
+            environment["image"][key] = os.environ[name]
+
+    venv = Path(os.environ.get("VIRTUAL_ENV") or STATE / "env" / "venv")
+    if (venv / "bin" / "python").exists():
+        pins = freeze(venv / "bin" / "python", "venv", editables)
+        if pins is not None:
+            write(out / "venv-requirements.txt", pins, written)
+            environment["files"]["venv-requirements.txt"] = "venv"
+        environment["python"] = pyvenv(venv)["python"]
+
+    for prefix in sorted((STATE / "env" / "venvs").glob("*/")):
+        if (prefix / "bin" / "python").exists():
+            pins = freeze(prefix / "bin" / "python", f"venvs/{prefix.name}", editables)
+            if pins is not None:
+                name = f"uv-venv-{prefix.name}-requirements.txt"
+                write(out / name, pins, written)
+                environment["files"][name] = f"venvs/{prefix.name}"
+                environment["venvs"][prefix.name] = pyvenv(prefix)
+
+    conda_root = Path(os.environ.get("CONDA_ENVS_DIRS") or STATE / "env" / "conda")
+    if shutil.which("conda"):
+        for prefix in sorted(conda_root.glob("*/")):
+            if (prefix / "conda-meta").is_dir():
+                exported = run(["conda", "env", "export", "--no-builds", "-p", str(prefix)])
+                if exported.returncode != 0:
+                    print(f"Could not export the conda environment {prefix.name}: {exported.stderr.strip()}", file=sys.stderr)
+                    continue
+                # The prefix names this computer's folder; restore gives its own.
+                text = "".join(line + "\n" for line in exported.stdout.splitlines() if not line.startswith("prefix:"))
+                name = f"conda-{prefix.name}.yml"
+                write(out / name, text, written)
+                environment["files"][name] = f"conda/{prefix.name}"
+                environment["conda"].append(prefix.name)
+
+    # The project's R library (R_LIBS_USER) as an renv lockfile, which renv::restore(lockfile = …) rebuilds.
+    # renv projects keep their own renv.lock. --no-init-file: a workspace .Rprofile may activate an renv
+    # project instead.
+    library, version = r_library()
+    if version:
+        environment["r"] = version
+    lock = out / "R-library.lock"
+    if library and library.is_dir() and any(entry.is_dir() for entry in library.iterdir()):
+        result = run(["Rscript", "--no-init-file", "-e",
+                      'args <- commandArgs(TRUE); renv::snapshot(project = tempfile(), library = args[1], '
+                      'lockfile = args[2], type = "all", prompt = FALSE, force = TRUE)', str(library), str(lock)])
+        if result.returncode == 0:
+            written.append(lock.name)
+            environment["files"][lock.name] = "R"
+        else:
+            print("Could not export the R library", file=sys.stderr)
+    elif lock.exists():
+        lock.unlink()
+
+    write(out / "editables.json", json.dumps(editables, indent=2) + "\n", written)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    environment["exported_at"] = stamp
+    write(out / "environment.json", json.dumps(environment, indent=2) + "\n", written)
+    write(out / "exported-at", stamp + "\n", written)
+    unrestorable = [entry for entry in editables if not entry.get("code") and "workspace" not in entry]
+    for entry in unrestorable:
+        print(f"Note: {entry.get('requirement') or entry['path']} is installed from a local path outside the "
+              "workspace and the code folders; another computer cannot install it from the recipe", file=sys.stderr)
+    print(f"Environment recipe written to {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
