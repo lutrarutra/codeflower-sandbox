@@ -12,7 +12,7 @@ const checker = fileURLToPath(new URL('../bin/codeflower-export-check', import.m
 const python = ['python3', 'python'].find((name) => spawnSync(name, ['--version']).status === 0);
 const skip = python ? false : 'needs python3';
 
-function setup(t) {
+function setup(t, extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'codeflower-export-check-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = join(dir, 'state');
@@ -24,13 +24,13 @@ function setup(t) {
   };
   mkdirSync(join(data, 'input', 'toy'), { recursive: true });
   writeFileSync(join(data, 'input', 'toy', 'm.csv'), 'a,b\n1,2\n');
-  const env = { ...process.env, CODEFLOWER_TEST_STATE: state, CODEFLOWER_TEST_DATA: data };
+  const env = { ...process.env, CODEFLOWER_TEST_STATE: state, CODEFLOWER_TEST_DATA: data, ...extra };
   const run = (...args) => {
     const result = spawnSync(python, ['-I', checker, '--size-limit', '1K', ...args], { env, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout;
   };
-  const check = () => JSON.parse(run('--json'));
+  const check = (...args) => JSON.parse(run('--json', ...args));
   return { workspace, write, run, check };
 }
 
@@ -81,6 +81,52 @@ test('the check sorts the workspace as the export does and names what is in the 
   assert.equal(rows['/data/input/toy/'].how, '');
   assert.equal(rows['/data/input/toy/'].bytes, 8);
   assert.deepEqual(result.mounts_named, { input: ['toy'], output: ['gone'] });
+});
+
+test('many data files and much code take one pass, not one per file', { skip }, (t) => {
+  const { write, check } = setup(t);
+  // Read one by one against every line, this took minutes; the workspace in the field took days.
+  const files = 4000;
+  const lines = Array.from({ length: files }, (_, index) => `x${index} = load('../data/run/f${index}.csv')`);
+  write('scripts/01_load.py', lines.join('\n') + '\n');
+  write('scripts/02_more.py', Array.from({ length: files }, (_, index) => `y${index} = ${index}`).join('\n'));
+  for (let index = 0; index < files; index++) write(`data/run/f${index}.csv`, '1');
+  write('data/run/lost.csv', '1');
+  write('data/run/f1.csv.bak', '1'); // a longer name is not a mention of f1.csv
+  const started = Date.now();
+  const found = check('--size-limit', '10M').problems.map((problem) => `${problem.kind} ${problem.path}`);
+  assert.ok(Date.now() - started < 20000, `took ${Date.now() - started} ms`);
+  const sources = found.filter((problem) => problem.startsWith('no-source'));
+  assert.deepEqual(sources.sort(), ['no-source data/run/f1.csv.bak', 'no-source data/run/lost.csv']);
+});
+
+test('a workspace that is mostly code is named, with its biggest folders and its nested data', { skip }, (t) => {
+  const { write, check, run } = setup(t, { CODEFLOWER_TEST_BIG_CODE_FILES: '20', CODEFLOWER_TEST_TEXT_BUDGET: '200' });
+  write('scripts/run.py', "open('data/a.csv')\n");
+  for (let index = 0; index < 30; index++) write(`eval/data/run${index}.py`, `# ${'x'.repeat(50)}\n`);
+  write('eval/results/score.txt', '1');
+  write('eval/results/data/inner.txt', '1'); // inside a nested folder already named
+  write('pipelines/p/data/ref.txt', '1'); // a pipeline keeps its own layout
+  for (let index = 0; index < 30; index++) write(`plot${index}.png`, 'png');
+  write('data/a.csv', '1');
+  write('data/b.csv', '1');
+  const result = check();
+  const found = result.problems.map((problem) => `${problem.kind} ${problem.path}`);
+  assert.ok(found.includes('code-too-big code part'), found.join('; '));
+  assert.ok(found.includes('nested-data eval/data/'));
+  assert.ok(found.includes('nested-data eval/results/'));
+  assert.ok(!found.some((problem) => /eval\/results\/data\/|pipelines\/p\/data\//.test(problem)));
+  assert.deepEqual(result.code_folders['eval/'], { files: 32, bytes: 30 * 53 + 2 });
+  assert.ok(result.text_unread.files > 0);
+  // With the code read in part, data no read script names is not called sourceless.
+  assert.ok(!found.some((problem) => problem.startsWith('no-source')), found.join('; '));
+  // Problems of one kind are capped.
+  const figures = result.problems.filter((problem) => problem.kind === 'figure-in-code');
+  assert.equal(figures.length, 26);
+  assert.equal(figures.at(-1).path, '… 5 more');
+  const text = run();
+  assert.match(text, /Biggest folders of the code part/);
+  assert.match(text, /were not read/);
 });
 
 test('--write keeps the table in EXPORT.md and what the agent wrote in it', { skip }, (t) => {

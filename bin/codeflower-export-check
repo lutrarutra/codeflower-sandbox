@@ -54,6 +54,16 @@ TEXT_NAMES = {"Snakefile", "Makefile", "Dockerfile", "nextflow.config"}
 # (codeflower-repro's pipelines/NAME has its own data/ and results/).
 OWN_LAYOUT = ("pipelines", "roots", "plans", ".git", "assets", "docs")
 TABLE_LIMIT = 1 << 20
+# The code's text read for the checks of paths and sources, scripts/ first: a workspace that is mostly code by the
+# rules (an old one, before the layout) holds far more, and those checks would take days.
+TEXT_BUDGET = int(os.environ.get("CODEFLOWER_TEST_TEXT_BUDGET") or 64 << 20)
+TEXT_FILE_LIMIT = 2 << 20
+# A code part this big is a workspace still to sort, not code.
+BIG_CODE_FILES = int(os.environ.get("CODEFLOWER_TEST_BIG_CODE_FILES") or 20000)
+BIG_CODE_BYTES = 1 << 30
+CODE_FOLDER_DEPTH = 3
+PROBLEMS_PER_KIND = 25
+TOKEN = re.compile(r"[\w.\-/]+")
 
 HOST_PATH = re.compile(r"(?<![\w./-])(/Users/[^\s'\"`]+|/home/[^\s'\"`]+|/private/(?:var|tmp)/[^\s'\"`]+|"
                        r"\b[A-Za-z]:\\{1,2}[A-Za-z][^\s'\"`]*)")
@@ -165,17 +175,46 @@ class Rules:
 
 # --- walking ---
 
-def usage(folder):
+class Progress:
+    """A line on stderr now and then, for big workspaces on slow file systems."""
+
+    def __init__(self):
+        self.files = 0
+        self.start = self.shown = time.monotonic()
+
+    def tick(self, count=1):
+        self.files += count
+        now = time.monotonic()
+        if now - self.shown >= 15:
+            self.shown = now
+            print(f"codeflower-export-check: {self.files} files looked at ({now - self.start:.0f} s)…",
+                  file=sys.stderr, flush=True)
+
+
+PROGRESS = Progress()
+
+
+def usage(folder, collect=None):
+    """A folder's regular files and their bytes, links not followed; collect gets each file's workspace path."""
     files = size = 0
-    for root, folders, names in os.walk(folder):
-        for name in names:
+    stack = [folder]
+    while stack:
+        try:
+            entries = list(os.scandir(stack.pop()))
+        except OSError:
+            continue
+        for entry in entries:
             try:
-                info = os.lstat(os.path.join(root, name))
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    files += 1
+                    size += entry.stat(follow_symlinks=False).st_size
+                    if collect is not None:
+                        collect.append(os.path.relpath(entry.path, WORKSPACE))
             except OSError:
                 continue
-            if os.path.isfile(os.path.join(root, name)) and not os.path.islink(os.path.join(root, name)):
-                files += 1
-                size += info.st_size
+        PROGRESS.tick(len(entries))
     return files, size
 
 
@@ -186,9 +225,23 @@ class Survey:
         self.folders = {}       # top folder (or "." for top files) -> {part: [files, bytes]}
         self.missing = []       # rows of what a default export leaves out, as the app lists them
         self.code_files = []    # (relative, size) of the code part
+        self.code_folders = {}  # folder of the code part, CODE_FOLDER_DEPTH deep at most -> [files, bytes]
+        self.nested = {}        # code folder named like a part's (eval/data/) -> [files, bytes]
         self.data_files = []    # relative paths of files in left-out data folders, for the orphan check
         self.links = []
         self.cache = [0, 0]
+
+    def count_code(self, relative, size):
+        self.code_files.append((relative, size))
+        segments = relative.split("/")[:-1]
+        for end in range(1, len(segments) + 1):
+            folder = "/".join(segments[:end]) + "/"
+            counts = [self.nested[folder]] if folder in self.nested else []
+            if end <= CODE_FOLDER_DEPTH:
+                counts.append(self.code_folders.setdefault(folder, [0, 0]))
+            for count in counts:
+                count[0] += 1
+                count[1] += size
 
     def count(self, part, relative, files, size):
         totals = self.parts.setdefault(part, [0, 0])
@@ -204,6 +257,7 @@ class Survey:
             entries = sorted(os.scandir(folder), key=lambda entry: entry.name)
         except OSError:
             return
+        PROGRESS.tick(len(entries))
         for entry in entries:
             path = f"{relative}{entry.name}"
             if entry.is_symlink():
@@ -212,10 +266,16 @@ class Survey:
             if entry.is_dir():
                 decided = self.rules.folder(path)
                 if decided is None or decided[0] == "code":
+                    # Only the top's data/, results/, … decide by name: one deeper goes as code.
+                    if relative and entry.name in RESULTS_FOLDERS + DATA_FOLDERS and \
+                            relative.split("/")[0] not in OWN_LAYOUT and \
+                            not any(path.startswith(folder) for folder in self.nested):
+                        self.nested[path + "/"] = [0, 0]
                     self.walk(Path(entry.path), path + "/")
                     continue
                 part, reason = decided
-                files, size = usage(entry.path)
+                collect = [] if part == "data" else None
+                files, size = usage(entry.path, collect)
                 if reason == "cache":
                     self.cache[0] += files
                     self.cache[1] += size
@@ -227,9 +287,7 @@ class Survey:
                 if part:
                     self.count(part, path + "/", files, size)
                 if part == "data":
-                    for root, _, names in os.walk(entry.path):
-                        for name in names:
-                            self.data_files.append(os.path.relpath(os.path.join(root, name), WORKSPACE))
+                    self.data_files.extend(collect)
                 continue
             if not entry.is_file():
                 continue
@@ -242,7 +300,7 @@ class Survey:
             if part:
                 self.count(part, path, 1, size)
             if part == "code":
-                self.code_files.append((path, size))
+                self.count_code(path, size)
             else:
                 self.missing.append({"path": path, "part": part, "reason": reason, "files": 1, "bytes": size})
                 if part == "data":
@@ -256,32 +314,70 @@ def is_text(relative):
     return name in TEXT_NAMES or Path(name).suffix.lower() in TEXT_SUFFIXES
 
 
+def scripts_first(relative):
+    return not relative.startswith("scripts/"), "/" in relative, relative
+
+
 def read_code(code_files):
-    """The code part's text files, by path (big files and .git skipped)."""
+    """The code part's text files, by path, scripts/ and the top first (big files and .git skipped), up to
+    TEXT_BUDGET; then the files and bytes of text left unread."""
     texts = {}
-    for relative, size in code_files:
-        if relative.startswith(".git/") or relative == NOTE or not is_text(relative) or size > 2 << 20:
+    total = 0
+    left = [0, 0]
+    for relative, size in sorted(code_files, key=lambda item: scripts_first(item[0])):
+        if relative.startswith(".git/") or relative == NOTE or not is_text(relative) or size > TEXT_FILE_LIMIT:
+            continue
+        if total + size > TEXT_BUDGET:
+            left[0] += 1
+            left[1] += size
             continue
         try:
             texts[relative] = (WORKSPACE / relative).read_text(errors="replace")
+            total += size
         except OSError:
             pass
-    return texts
+        PROGRESS.tick()
+    return texts, left
 
 
-def mentions(texts, needle):
-    """(file, line) of the code that names needle, scripts first."""
-    found = []
-    for relative, text in texts.items():
-        for line in text.splitlines():
-            if needle in line:
-                found.append((relative, line))
-                break
-    found.sort(key=lambda item: (not item[0].startswith("scripts/"), item[0]))
-    return found
+class Mentions:
+    """Where the code names each of a set of paths and file names: the (file, line)s, scripts first, found in one
+    pass over the code's text. A name counts where it is a whole path-like word of a line or ends one at a slash
+    (`data/raw.csv` in `'../data/raw.csv'`), not inside a longer name."""
+
+    PER_NEEDLE = 8
+
+    def __init__(self, texts, needles):
+        self.found = {}
+        if not needles:
+            return
+        for relative in sorted(texts, key=scripts_first):
+            named = set()
+            for line in texts[relative].splitlines():
+                for token in TOKEN.findall(line):
+                    token = token.rstrip("./")
+                    while token:
+                        if token in needles and token not in named:
+                            named.add(token)
+                            found = self.found.setdefault(token, [])
+                            if len(found) < self.PER_NEEDLE:
+                                found.append((relative, line))
+                        _, slash, token = token.partition("/")
+                        if not slash:
+                            break
+
+    def __call__(self, needle):
+        return self.found.get(needle, [])
 
 
-def guess_how(row, texts):
+def needles(path):
+    """What names path in the code: the path, and its name when that is long enough to tell."""
+    path = path.rstrip("/")
+    name = path.rpartition("/")[2]
+    return [path] + ([name] if len(name) >= 5 and name != path else [])
+
+
+def guess_how(row, texts, mentions):
     """A guess at how to get a missing row back, marked with `?` for the agent to check, or ''."""
     path = row["path"]
     if row["reason"] == "input":
@@ -290,11 +386,8 @@ def guess_how(row, texts):
         scripts = sorted(relative for relative in texts if relative.startswith("scripts/") and
                          Path(relative).suffix.lower() in SCRIPT_SUFFIXES)
         return "? rerun `scripts/` in order" if scripts else ""
-    name = path.rstrip("/").rpartition("/")[2]
-    for needle in (path.rstrip("/"), name if len(name) >= 5 else None):
-        if not needle:
-            continue
-        found = mentions(texts, needle)
+    for needle in needles(path):
+        found = mentions(needle)
         for relative, line in found:
             if DOWNLOADS.search(line):
                 return f"? downloaded by `{relative}`"
@@ -473,12 +566,32 @@ def check(size_limit):
     rules = Rules(WORKSPACE, size_limit)
     survey = Survey(rules)
     survey.walk()
-    texts = read_code(survey.code_files)
+    texts, text_left = read_code(survey.code_files)
     text, notes = read_note()
     problems = []
+    more = {}
 
     def problem(kind, path, fix):
-        problems.append({"kind": kind, "path": path, "fix": fix})
+        if sum(item["kind"] == kind for item in problems) < PROBLEMS_PER_KIND:
+            problems.append({"kind": kind, "path": path, "fix": fix})
+        else:
+            more[kind] = more.get(kind, 0) + 1
+
+    # A workspace that is mostly code by the rules: sort it before anything else.
+    code_count, code_bytes = survey.parts.get("code", [0, 0])
+    big_code = code_count > BIG_CODE_FILES or code_bytes > BIG_CODE_BYTES
+    if big_code:
+        problem("code-too-big", "code part", f"{code_count} files, {size_text(code_bytes)}: a default export takes "
+                "all of it, since only the top's data/, results/, figures/, reports/ and logs/ (and what .gitignore "
+                "names) stay behind. Name what never goes (old experiments, scratch) in .codeflowerignore and the "
+                "data in .gitignore, which then goes only with --with-data; see its biggest folders above. Then "
+                "check again.")
+    for folder, (files, size) in survey.nested.items():
+        if files:
+            problem("nested-data", folder, f"{size_text(size)}, {files} files, goes as code: only the top's folders "
+                    f"decide by name. If it is data or results, not code (a package's own data/ is code), add "
+                    f"`{folder}` to .gitignore so it goes only with --with-data, or to .codeflowerignore if it never "
+                    "should.")
 
     # What is in the wrong place.
     for row in survey.missing:
@@ -525,20 +638,21 @@ def check(size_limit):
         problem("links", ", ".join(survey.links[:5]), "symbolic links never go in an export: copy what they "
                 "point to, or say in EXPORT.md where it is.")
 
-    # Where the data comes from.
-    orphans = []
-    for relative in survey.data_files:
-        name = relative.rpartition("/")[2]
-        if relative.startswith("logs/") or mentions(texts, relative) or len(name) >= 5 and mentions(texts, name):
-            continue
-        if how_for(notes, relative).lstrip("? ") and relative in notes:
-            continue
-        orphans.append(relative)
-    for relative in orphans[:20]:
-        problem("no-source", relative, "no script names it: say in EXPORT.md where it comes from (a row "
-                "for it in the table), or add the step that makes or downloads it.")
-    if len(orphans) > 20:
-        problem("no-source", f"… {len(orphans) - 20} more in data/", "as above")
+    # Where the data comes from. With only part of the code read, a file no read script names may still have a
+    # source: the check waits for a workspace sorted first.
+    rows = [dict(row) for row in survey.missing if row["part"] in ("results", "data") or row["reason"] == "ignored"]
+    wanted = {needle for row in rows for needle in needles(row["path"])}
+    if not text_left[0]:
+        wanted.update(needle for relative in survey.data_files for needle in needles(relative))
+    mentions = Mentions(texts, wanted)
+    if not text_left[0]:
+        for relative in survey.data_files:
+            if relative.startswith("logs/") or any(mentions(needle) for needle in needles(relative)):
+                continue
+            if how_for(notes, relative).lstrip("? ") and relative in notes:
+                continue
+            problem("no-source", relative, "no script names it: say in EXPORT.md where it comes from (a row "
+                    "for it in the table), or add the step that makes or downloads it.")
 
     # The environment.
     recipe = recipe_state()
@@ -551,12 +665,11 @@ def check(size_limit):
 
     # What stays behind, and EXPORT.md.
     input_sizes = {name: usage(DATA / "input" / name) for name in mounted("input")}
-    rows = [dict(row) for row in survey.missing if row["part"] in ("results", "data") or row["reason"] == "ignored"]
     for name, (files, size) in input_sizes.items():
         rows.append({"path": f"/data/input/{name}/", "part": "inputs", "reason": "input", "files": files,
                      "bytes": size})
     for row in rows:
-        row["how"] = how_for(notes, row["path"]) or guess_how(row, texts)
+        row["how"] = how_for(notes, row["path"]) or guess_how(row, texts, mentions)
     if text is None:
         problem("note", NOTE, "missing: run `codeflower-export-check --write`, then fill in its sections and the "
                 "How column.")
@@ -574,9 +687,14 @@ def check(size_limit):
             elif not row["how"] or row["how"].startswith("?"):
                 problem("how", row["path"], "no checked note on how to get it back: fill in its How cell.")
 
+    for kind, count in more.items():
+        problems.append({"kind": kind, "path": f"… {count} more", "fix": "as above"})
     env_files, env_size = env_snapshot_size()
     default_size = survey.parts.get("code", [0, 0])[1]
+    biggest = sorted(survey.code_folders.items(), key=lambda item: -item[1][1])[:15]
     return {
+        "code_folders": {folder: {"files": count[0], "bytes": count[1]} for folder, count in biggest},
+        "text_unread": {"files": text_left[0], "bytes": text_left[1]},
         "workspace": str(WORKSPACE),
         "size_limit": size_limit,
         "parts": {part: {"files": count[0], "bytes": count[1], "export": FLAGS[part]}
@@ -623,13 +741,25 @@ def report(result):
         label = "(top)" if folder == "." else folder + "/"
         for part, count in parts.items():
             out.append(f"  {label:<24} {part:<8} {count['files']:>7} {size_text(count['bytes']):>10}")
+    code = result["parts"].get("code", {"files": 0, "bytes": 0})
+    if code["files"] > BIG_CODE_FILES or code["bytes"] > BIG_CODE_BYTES:
+        out.append(f"\nBiggest folders of the code part ({CODE_FOLDER_DEPTH} deep at most):")
+        for folder, count in result["code_folders"].items():
+            out.append(f"  {folder:<40} {count['files']:>7} {size_text(count['bytes']):>10}")
+    unread = result["text_unread"]
+    if unread["files"]:
+        out.append(f"\nThe code's text is over {binary_size(TEXT_BUDGET)}: {unread['files']} text files "
+                   f"({size_text(unread['bytes'])}) were not read, so paths and sources are checked in part only and "
+                   "data without a source is not listed. Sort the workspace first.")
     rows = result["stays_behind"]
     if rows:
         out.append("\nWhat a default export leaves behind, and how to get it back:")
-        for row in rows:
+        for row in rows[:50]:
             size = row_size(row)
             out.append(f"  {row['path']}" + (f" ({size})" if size else "") + f": {WHY.get(row['reason'], row['reason'])}"
                        + f". How: {row['how'] or '-'}")
+        if len(rows) > 50:
+            out.append(f"  … {len(rows) - 50} more (--json lists them all)")
     if result["mounts_named"]:
         out.append("\nFolders the code names: " + ", ".join(
             f"/data/{kind}/{name}" for kind, found in result["mounts_named"].items() for name in found))

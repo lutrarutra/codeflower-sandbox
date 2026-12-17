@@ -36,6 +36,14 @@ or downloaded again, and `EXPORT.md` says how.
    what to fix. `--json` gives the same as data; `--size-limit` follows the export's flag.
 2. **Fix the layout** (AGENTS.md's: `scripts/` code and configs, `data/` large data, `figures/`, `results/`
    small tables, `reports/`, `logs/`):
+   - `code-too-big` comes first: only the top's `data/`, `results/`, `figures/`, `reports/` and `logs/` decide a
+     part by name, so in a workspace older than that layout nearly everything is code. Don't move the user's
+     folders for it: from the biggest folders the check lists, write what never goes (old experiments, scratch,
+     copies) into `.codeflowerignore` and the data into `.gitignore` (it then goes only with `--with-data`), then
+     check again. Until then the check reads only part of the code, so it does not list data without a source.
+   - `nested-data`: a `data/` or `results/` below the top (`eval/data/`) goes as code. Add it to `.gitignore`
+     if it is data or results, to `.codeflowerignore` if it never should go, or leave it if it is code (a
+     package's own `data/`).
    - `large`, `data-in-code`: move the file to `data/`, and change the code that writes and reads it.
    - `table-in-code`, `figure-in-code`, `script-at-top`: move it where it belongs, and fix the paths that name
      it.
