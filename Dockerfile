@@ -22,7 +22,7 @@ ARG CODEX_VERSION=0.177.4
 ARG OPENCODE_VERSION=1.19.6
 ARG COPILOT_VERSION=1.0.127
 # codeflower-audit, for paper audits (the audit stage below).
-ARG CODEFLOWER_AUDIT_VERSION=v0.5.0
+ARG CODEFLOWER_AUDIT_VERSION=v0.5.1
 # Antigravity CLI: the release codeflower-agents downloads and checks against
 # the hash. `make antigravity-pin` sets these from Google's release manifests.
 ARG ANTIGRAVITY_VERSION=1.5.31
