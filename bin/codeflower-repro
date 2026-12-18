@@ -842,7 +842,8 @@ def command_init(args):
         (pipeline / "data" / "example.csv").write_text("gene,count\nCD3E,12\nMS4A1,7\n")
     write_tsv(pipeline / DATA_MANIFEST, DATA_COLUMNS, [])
     (pipeline / "README.md").write_text(README_TEMPLATE.format(title=args.title or name, name=name))
-    (pipeline / ".gitignore").write_text("results/\nlogs/\nbenchmarks/\n.snakemake/\n.repro/\n")
+    # Anchored: an unanchored results/ would also hide expected/reference/results/, which is packed and sealed.
+    (pipeline / ".gitignore").write_text("/results/\n/logs/\n/benchmarks/\n/.snakemake/\n/.repro/\n")
     manifest = {
         "codeflower_repro": SCHEMA,
         "title": args.title or name,
