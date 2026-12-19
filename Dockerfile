@@ -8,7 +8,7 @@
 # agent installed while a sandbox runs is there at once.
 # Claude Code: the Claude Agent SDK version the Claude ACP adapter pins in
 # package-lock.json (the build checks that), and its CLI.
-ARG CLAUDE_AGENT_SDK_VERSION=0.3.341
+ARG CLAUDE_AGENT_SDK_VERSION=0.3.347
 # DeepSeek Harness: the version agents/dsh/package-lock.json pins; that
 # lockfile is in the image, and codeflower-agents installs its packages.
 ARG DSH_VERSION=0.2.2-rc.5
