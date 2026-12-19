@@ -18,7 +18,7 @@ ARG DSH_VERSION=0.2.2-rc.5
 ARG PI_VERSION=1.10.0
 # Codex, OpenCode and GitHub Copilot CLI: the versions package-lock.json pins
 # (the build checks those too; npm installs them for the build only).
-ARG CODEX_VERSION=0.177.4
+ARG CODEX_VERSION=0.178.0
 ARG OPENCODE_VERSION=1.19.6
 ARG COPILOT_VERSION=1.0.127
 # codeflower-audit, for paper audits (the audit stage below).
