@@ -20,7 +20,7 @@ ARG PI_VERSION=1.10.0
 # (the build checks those too; npm installs them for the build only).
 ARG CODEX_VERSION=0.178.0
 ARG OPENCODE_VERSION=1.19.6
-ARG COPILOT_VERSION=1.0.127
+ARG COPILOT_VERSION=1.0.129
 # codeflower-audit, for paper audits (the audit stage below).
 ARG CODEFLOWER_AUDIT_VERSION=v0.5.1
 # Antigravity CLI: the release codeflower-agents downloads and checks against

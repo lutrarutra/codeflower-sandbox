@@ -10,8 +10,8 @@
     "zod": "4.6.7"
   },
   "optionalDependencies": {
-    "@github/copilot-linux-arm64": "1.0.127",
-    "@github/copilot-linux-x64": "1.0.127",
+    "@github/copilot-linux-arm64": "1.0.129",
+    "@github/copilot-linux-x64": "1.0.129",
     "opencode-linux-arm64": "1.19.6",
     "opencode-linux-x64-baseline": "1.19.6"
   },
