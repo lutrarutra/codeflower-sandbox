@@ -54,6 +54,25 @@ export async function readJson(file) {
   }
 }
 
+/**
+ * A message's words without its markdown, for a title: code blocks left out
+ * (a pasted log or file says nothing of what the chat is about), the text of
+ * links, inline code, emphasis and headings kept without their marks.
+ */
+export function plainText(markdown) {
+  return markdown
+    .replace(/\r\n?/g, '\n')
+    .replace(/^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n {0,3}\1[`~]*[ \t]*(?=\n|$)|(?![\s\S]))/gm, ' ')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`+([^`\n]+?)`+/g, '$1')
+    .replace(/^ {0,3}(?:#{1,6}[ \t]+|>[ \t]?|(?:[-*+]|\d{1,9}[.)])[ \t]+)/gm, '')
+    .replace(/(\*\*|__)(?=\S)([^\n]*?\S)\1/g, '$2')
+    .replace(/(^|[^\w*])\*(?=\S)([^*\n]*?\S)\*(?![\w*])/g, '$1$2')
+    .replace(/(^|[^\w])_(?=\S)([^_\n]*?\S)_(?!\w)/g, '$1$2')
+    .replace(/~~(?=\S)([^\n]*?\S)~~/g, '$1');
+}
+
 function promptTitle(prompt) {
   if (!Array.isArray(prompt)) {
     return undefined;
@@ -72,7 +91,7 @@ function promptTitle(prompt) {
         !chatFrom(block) &&
         !asideNotice(block)
     )
-    .map((block) => block.text)
+    .map((block) => plainText(block.text))
     .join(' ')
     .replace(/\s+/g, ' ')
     .trim();
