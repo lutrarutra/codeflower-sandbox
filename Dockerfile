@@ -25,11 +25,11 @@ ARG COPILOT_VERSION=1.0.129
 ARG CODEFLOWER_AUDIT_VERSION=v0.5.1
 # Antigravity CLI: the release codeflower-agents downloads and checks against
 # the hash. `make antigravity-pin` sets these from Google's release manifests.
-ARG ANTIGRAVITY_VERSION=1.5.31
-ARG ANTIGRAVITY_URL_AMD64=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-6688508300099584/linux-x64/cli_linux_x64.tar.gz
-ARG ANTIGRAVITY_SHA512_AMD64=b9ac5518d117a83a2e785a9d8e82f923a3b90fc2babf412fce90d374d82627a1b40e3b54896420e70b2cb2ecbdd92ba83f14b1400ca543d377da1ade3437bb9b
-ARG ANTIGRAVITY_URL_ARM64=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-6688508300099584/linux-arm/cli_linux_arm64.tar.gz
-ARG ANTIGRAVITY_SHA512_ARM64=1d9356f01104f43ad851009ad0afd28edf909fe8e3d217469714841a44e38f788617468fa46990b95a53d3e56b7fe3602b76dc8781364215ddd6d498cd1527b9
+ARG ANTIGRAVITY_VERSION=1.6.1
+ARG ANTIGRAVITY_URL_AMD64=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.1-5833254750781440/linux-x64/cli_linux_x64.tar.gz
+ARG ANTIGRAVITY_SHA512_AMD64=30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0
+ARG ANTIGRAVITY_URL_ARM64=https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.1-5833254750781440/linux-arm/cli_linux_arm64.tar.gz
+ARG ANTIGRAVITY_SHA512_ARM64=285b61051acd1d6ff45caf837e7ec8c967fd19ebaae3f9f497f1e1518d90c7eed0cff59a5d210d59f52488655868e405f4fef4cd3d9c9908cd7288edf75cd474
 
 FROM node:24-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530 AS dsh-runtime
 ARG DSH_VERSION
