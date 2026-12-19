@@ -133,7 +133,7 @@ COPY --from=page-build /ui/dist-web /
 # has no tags: pinned by commit. A development build uses the workspace checkout
 # instead: --build-context docs=../site.
 FROM scratch AS docs
-ADD --keep-git-dir=false https://github.com/lutrarutra/codeflower-docs.git#c7f6dbf726be041b556b37e556bf2411895a9f34 /
+ADD --keep-git-dir=false https://github.com/lutrarutra/codeflower-docs.git#2c4965620a35afda75f71d5a9b7f7f74add2ee7c /
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 ARG DSH_VERSION
